@@ -1,14 +1,18 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/zachary9757/3x-abuse-guard/internal/config"
+	"github.com/zachary9757/3x-abuse-guard/internal/logwatch"
 	"github.com/zachary9757/3x-abuse-guard/internal/panel"
 )
 
@@ -18,13 +22,32 @@ type Check struct {
 	Message string
 }
 
-func Doctor(ctx context.Context, cfg config.Config) []Check {
-	checks := []Check{}
+func openLog(path string) (*os.File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("access log must be a readable regular file")
+	}
+	return os.Open(path)
+}
 
-	if _, err := os.Stat(cfg.Xray.AccessLog); err != nil {
+func Doctor(ctx context.Context, cfg config.Config) []Check {
+	effective := buildPolicyConfig(cfg)
+	checks := []Check{{"policy", true, fmt.Sprintf("mode=%s backend=%s; email > inbound > traffic > default; notify-only low confidence traffic stays protected; profiles=%+v traffic=%v", cfg.Policy.Mode, cfg.Firewall.Backend, effective.Profiles, effective.Assignments.Traffic)}}
+
+	logFile, err := openLog(cfg.Xray.AccessLog)
+	if err != nil {
 		checks = append(checks, Check{"access log", false, err.Error()})
 	} else {
-		checks = append(checks, Check{"access log", true, cfg.Xray.AccessLog})
+		info, statErr := logFile.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			checks = append(checks, Check{"access log", false, "access log must be a readable regular file"})
+		} else {
+			checks = append(checks, Check{"access log", true, cfg.Xray.AccessLog})
+		}
+		_ = logFile.Close()
 	}
 
 	client, authMode, err := newPanelClient(cfg)
@@ -40,6 +63,7 @@ func Doctor(ctx context.Context, cfg config.Config) []Check {
 		return checks
 	}
 	checks = append(checks, Check{"panel api", true, cfg.Panel.BaseURL})
+	checks = append(checks, sourceChecks(cfg, xrayConfig)...)
 	inbounds, err := client.GetInbounds(ctx)
 	if err != nil {
 		checks = append(checks, Check{"native TUIC attribution", false, "cannot inspect panel inbounds: " + panelAPIErrorMessage(err)})
@@ -47,6 +71,7 @@ func Doctor(ctx context.Context, cfg config.Config) []Check {
 	} else {
 		checks = append(checks, inspectNativeTUIC(inbounds, xrayConfig))
 		checks = append(checks, inspectKernelAmneziaWG(inbounds))
+		checks = append(checks, inspectRecentAccessLog(cfg, inbounds, xrayConfig))
 	}
 	status, err := client.GetServerStatus(ctx)
 	switch {
@@ -79,7 +104,7 @@ func panelAPIErrorMessage(err error) string {
 	case 401:
 		return err.Error() + "; token or login credentials are invalid, expired, or rotated"
 	case 403:
-		return err.Error() + "; 3x-ui API token requires admin scope"
+		return err.Error() + "; 3x-ui API token requires admin scope; for login auth verify cookie and CSRF refresh"
 	default:
 		return err.Error()
 	}
@@ -129,7 +154,7 @@ func inspectNativeTUIC(inbounds []panel.Inbound, xrayConfig map[string]any) Chec
 	if len(unsupported) > 0 {
 		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v require a password-authenticated loopback SOCKS relay with nonempty account users; Xray access logs cannot reliably attribute abuse to a client", unsupported)}
 	}
-	return Check{"native TUIC attribution", true, "no un-attributable local native TUIC relay found"}
+	return Check{"native TUIC attribution", true, "local native TUIC relay structure is compatible; client email in access logs requires a recent sample"}
 }
 
 func inspectKernelAmneziaWG(inbounds []panel.Inbound) Check {
@@ -162,16 +187,120 @@ func inspectKernelAmneziaWG(inbounds []panel.Inbound) Check {
 	return Check{"kernel AmneziaWG protection", true, "no enabled local kernel-mode AmneziaWG inbound found; remote inbounds require doctor on their node"}
 }
 
+// inspectRecentAccessLog reads only the end of the host-visible file. Relay
+// configuration alone does not prove that the running core emits identities.
+func inspectRecentAccessLog(cfg config.Config, inbounds []panel.Inbound, generated map[string]any) Check {
+	enabled := make(map[string]bool)
+	type sample struct {
+		latest         string
+		count, missing int
+	}
+	local := map[string]*sample{}
+	for _, inbound := range inbounds {
+		if inbound.Enable && inbound.NodeID == nil {
+			enabled[inbound.Tag] = true
+		}
+	}
+	for _, raw := range list(generated["inbounds"]) {
+		m, ok := raw.(map[string]any)
+		if !ok || !isUserFacingInbound(m) {
+			continue
+		}
+		tag := stringValue(m["tag"])
+		if !enabled[tag] {
+			continue
+		}
+		local[tag] = &sample{}
+	}
+	if len(local) == 0 {
+		return Check{"recent access log", true, "no local enabled user inbounds to sample"}
+	}
+	file, err := openLog(cfg.Xray.AccessLog)
+	if err != nil {
+		return Check{"recent access log", false, "recent access log unavailable: " + err.Error()}
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return Check{"recent access log", false, "recent access log must be a readable regular file"}
+	}
+	const maxSampleBytes int64 = 64 << 10
+	start := info.Size() - maxSampleBytes
+	if start < 0 {
+		start = 0
+	}
+	buffer := make([]byte, info.Size()-start)
+	count, err := file.ReadAt(buffer, start)
+	if err != nil && count == 0 {
+		return Check{"recent access log", false, "cannot read recent access log: " + err.Error()}
+	}
+	buffer = buffer[:count]
+	if start > 0 {
+		if firstEnd := bytes.IndexByte(buffer, '\n'); firstEnd >= 0 {
+			buffer = buffer[firstEnd+1:]
+		} else {
+			buffer = nil
+		}
+	}
+	if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
+		if lastEnd := bytes.LastIndexByte(buffer, '\n'); lastEnd >= 0 {
+			buffer = buffer[:lastEnd+1]
+		} else {
+			buffer = nil
+		}
+	}
+	now := time.Now()
+	unparsed, outsideWindow := 0, 0
+	for _, line := range bytes.Split(buffer, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		event, ok := logwatch.ParseLine(string(line), cfg.Xray.TorrentTag, cfg.Xray.BlockedTag)
+		if !ok {
+			unparsed++
+			continue
+		}
+		entry := local[event.Inbound]
+		if entry == nil {
+			continue
+		}
+		if event.Time.Before(now.Add(-24*time.Hour)) || event.Time.After(now.Add(time.Minute)) {
+			outsideWindow++
+			continue
+		}
+		entry.count++
+		if latest := event.Time.Format("2006-01-02 15:04:05"); latest > entry.latest {
+			entry.latest = latest
+		}
+		if event.Email == "" {
+			entry.missing++
+		}
+	}
+	var messages []string
+	ok := unparsed == 0
+	for tag, entry := range local {
+		if entry.count == 0 {
+			entry.latest = "unknown"
+		}
+		if entry.count == 0 || entry.missing > 0 {
+			ok = false
+		}
+		messages = append(messages, fmt.Sprintf("%s latest=%s, samples=%d, missing email=%d", tag, entry.latest, entry.count, entry.missing))
+	}
+	sort.Strings(messages)
+	return Check{"recent access log", ok, fmt.Sprintf("unparsed=%d; outside 24h window=%d; %s", unparsed, outsideWindow, strings.Join(messages, "; "))}
+}
+
 func inspectXrayConfig(xrayConfig map[string]any, cfg config.Config) []Check {
 	checks := []Check{}
-	accessOK, accessMessage := hasExpectedAccessLog(xrayConfig, cfg.Xray.AccessLog)
+	accessOK, accessMessage := hasExpectedAccessLog(xrayConfig, expectedLog(cfg.Xray))
 	checks = append(checks, Check{"xray access log", accessOK, accessMessage})
 	checks = append(checks, Check{"outbound " + cfg.Xray.TorrentTag, hasOutbound(xrayConfig, cfg.Xray.TorrentTag), "requires blackhole outbound"})
 	checks = append(checks, Check{"outbound " + cfg.Xray.BlockedTag, hasOutbound(xrayConfig, cfg.Xray.BlockedTag), "requires blackhole outbound"})
 	routing, _ := xrayConfig["routing"].(map[string]any)
 	routingScript, _ := routing["script"].(string)
 	if routingScript != "" {
-		message := "routing.script is active; incompatible with 3x-ui 3.11 static rules and unverifiable on older/custom cores"
+		message := "routing.script is active; incompatible with 3x-ui 3.12 static rules and unverifiable on older/custom cores"
 		checks = append(checks, Check{"routing " + cfg.Xray.TorrentTag, false, message})
 		checks = append(checks, Check{"routing " + cfg.Xray.BlockedTag, false, message})
 		checks = append(checks, Check{"routing AmneziaWG", false, message})
@@ -202,6 +331,9 @@ func hasExpectedAccessLog(cfg map[string]any, expected string) (bool, string) {
 	if filepath.Base(access) != filepath.Base(expected) {
 		return false, fmt.Sprintf("Xray writes %s but xray.access_log is %s", access, expected)
 	}
+	if stringValue(logConfig["maskAddress"]) != "" {
+		return false, "Xray access log maskAddress must be empty to preserve source IP"
+	}
 	return true, access
 }
 
@@ -222,8 +354,22 @@ func hasFirstProtocolRoutingOutbound(cfg map[string]any, tag string, protocol st
 	routing, _ := cfg["routing"].(map[string]any)
 	for _, rule := range list(routing["rules"]) {
 		m, ok := rule.(map[string]any)
-		if !ok || !contains(m["protocol"], protocol) {
+		if !ok {
 			continue
+		}
+		if isCatchAllRoutingRule(m) || isFullCoverageRoutingRule(m) {
+			return false, fmt.Sprintf("full-coverage route precedes %s rule", protocol)
+		}
+		if !contains(m["protocol"], protocol) {
+			continue
+		}
+		for _, key := range []string{"inboundTag", "user", "domain", "ip", "port", "network", "source", "sourcePort", "attrs"} {
+			if hasValues(m[key]) {
+				return false, fmt.Sprintf("first %s rule is constrained by %s; it cannot protect all clients", protocol, key)
+			}
+		}
+		if !containsOnly(m["protocol"], protocol) {
+			return false, fmt.Sprintf("first %s rule mixes protocols; use a dedicated rule", protocol)
 		}
 		actual := stringValue(m["outboundTag"])
 		if actual == tag {
@@ -245,7 +391,7 @@ func hasHighRiskRoutingOutbound(cfg map[string]any, tag string) (bool, string) {
 		if !ok {
 			continue
 		}
-		if isCatchAllRoutingRule(m) && !found {
+		if (isCatchAllRoutingRule(m) || isFullCoverageRoutingRule(m)) && !found {
 			return false, fmt.Sprintf("catch-all route at rule %d precedes %s abuse rules", index+1, tag)
 		}
 		if m["outboundTag"] == tag && (hasValues(m["ip"]) || hasValues(m["port"]) || hasValues(m["domain"])) {
@@ -268,6 +414,37 @@ func isCatchAllRoutingRule(rule map[string]any) bool {
 		}
 	}
 	return true
+}
+
+func containsOnly(value any, expected string) bool {
+	if values := list(value); len(values) > 0 {
+		for _, v := range values {
+			if !strings.EqualFold(stringValue(v), expected) {
+				return false
+			}
+		}
+		return true
+	}
+	return strings.EqualFold(stringValue(value), expected)
+}
+
+func isFullCoverageRoutingRule(rule map[string]any) bool {
+	if stringValue(rule["outboundTag"]) == "" {
+		return false
+	}
+	for _, key := range []string{"inboundTag", "user", "protocol", "domain", "ip", "source", "sourcePort", "attrs"} {
+		if hasValues(rule[key]) {
+			return false
+		}
+	}
+	port := strings.ReplaceAll(strings.ToLower(stringValue(rule["port"])), " ", "")
+	allPorts := port == "0-65535" || port == "1-65535" || port == "0-65535,1-65535"
+	if !allPorts && hasValues(rule["port"]) {
+		return false
+	}
+	network := strings.ToLower(strings.ReplaceAll(stringValue(rule["network"]), " ", ""))
+	allNetworks := network == "" || network == "tcp,udp" || network == "udp,tcp"
+	return allNetworks && (allPorts || network != "")
 }
 
 func hasSniffingOnUserInbounds(cfg map[string]any) (bool, string) {
@@ -299,7 +476,8 @@ func hasSniffingOnUserInbounds(cfg map[string]any) (bool, string) {
 func hasRequiredSniffing(sniffing map[string]any) bool {
 	enabled, _ := sniffing["enabled"].(bool)
 	routeOnly, _ := sniffing["routeOnly"].(bool)
-	return enabled && routeOnly && contains(sniffing["destOverride"], "http") && contains(sniffing["destOverride"], "tls") && contains(sniffing["destOverride"], "quic")
+	metadataOnly, _ := sniffing["metadataOnly"].(bool)
+	return enabled && routeOnly && !metadataOnly && contains(sniffing["destOverride"], "http") && contains(sniffing["destOverride"], "tls") && contains(sniffing["destOverride"], "quic")
 }
 
 // 3x-ui prepends these per-peer IPv6 egress rules to the saved routing rules.
@@ -339,7 +517,7 @@ func isUserFacingInbound(inbound map[string]any) bool {
 	if (!strings.EqualFold(protocol, "socks") && !strings.EqualFold(protocol, "mixed")) || (listen != "127.0.0.1" && listen != "::1") {
 		return true
 	}
-	// Authenticated loopback relays carry real client identities (AmneziaWG).
+	// Authenticated relays require sniffing even when access logs omit email.
 	// Anonymous internal proxies such as panel-egress remain excluded.
 	settings, _ := inbound["settings"].(map[string]any)
 	if !strings.EqualFold(stringValue(settings["auth"]), "password") {
@@ -367,7 +545,10 @@ func contains(value any, expected string) bool {
 }
 
 func hasValues(value any) bool {
-	return len(list(value)) > 0 || stringValue(value) != ""
+	if a, ok := value.([]any); ok {
+		return len(a) > 0
+	}
+	return stringValue(value) != ""
 }
 
 func stringValue(value any) string {

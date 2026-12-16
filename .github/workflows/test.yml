@@ -14,7 +14,14 @@ jobs:
           go-version: "1.22"
           cache: true
       - run: go test ./...
+      - run: go test -race ./...
       - run: go vet ./...
-      - run: bash -n scripts/install.sh scripts/install_test.sh
+      - run: bash -n scripts/install.sh && bash -n scripts/install_test.sh
       - run: bash scripts/install_test.sh
       - run: git diff --check
+      - name: Check firewall backends in a private network namespace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iptables nftables conntrack util-linux
+          go test -c -o "$RUNNER_TEMP/firewall.test" ./internal/firewall
+          sudo unshare --net -- env ABUSE_GUARD_FIREWALL_INTEGRATION=1 "$RUNNER_TEMP/firewall.test" -test.run '^TestRealBackendsInPrivateNetNS$' -test.v

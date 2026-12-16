@@ -50,17 +50,13 @@ type flakyNotifier struct {
 
 type failingBanStore struct{}
 
+func (failingBanStore) LockBans(context.Context) (func(), error) { return func() {}, nil }
+
 func (failingBanStore) RecordEvent(rec state.EventRecord) (state.EventRecord, error) {
 	return rec, nil
 }
 
-func (failingBanStore) SumScores(string, string, string, time.Time) (int, error) {
-	return 100, nil
-}
-
-func (failingBanStore) SumScoresForKind(string, string, string, string, time.Time) (int, error) {
-	return 0, nil
-}
+func (failingBanStore) SumScores(state.ScoreQuery) (int, error) { return 100, nil }
 
 func (failingBanStore) UpsertBan(state.BanRecord) error {
 	return errors.New("state write failed")
@@ -185,7 +181,7 @@ func (n *blockedNotifier) Notify(ctx context.Context, _ notify.Event) error {
 	return ctx.Err()
 }
 
-func TestBanStateFailureKeepsFirewallFailClosed(t *testing.T) {
+func TestBanStateFailureDoesNotCreateUntrackedRule(t *testing.T) {
 	fw := &rollbackRecordingFirewall{}
 	engine := NewEngine(Config{
 		Window:                 time.Hour,
@@ -198,7 +194,7 @@ func TestBanStateFailureKeepsFirewallFailClosed(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected state write failure")
 	}
-	if fw.blocked != 1 || fw.unblocked != 0 {
+	if fw.blocked != 0 || fw.unblocked != 0 {
 		t.Fatalf("firewall calls block=%d unblock=%d", fw.blocked, fw.unblocked)
 	}
 }
@@ -500,7 +496,7 @@ func TestDefaultConnectionRateNotifiesBeforeBlockThreshold(t *testing.T) {
 		},
 	}, store, fw, nil, notifier, nil)
 
-	start := time.Now()
+	start := time.Now().Add(-30 * time.Minute)
 	for group := 0; group < 2; group++ {
 		base := start.Add(time.Duration(group*6) * time.Minute)
 		for i := 0; i < 3; i++ {
@@ -556,7 +552,7 @@ func TestDefaultConnectionRateDoesNotAutoBlockAfterSustainedFindings(t *testing.
 		},
 	}, store, fw, nil, notifier, nil)
 
-	start := time.Now()
+	start := time.Now().Add(-30 * time.Minute)
 	for group := 0; group < 6; group++ {
 		base := start.Add(time.Duration(group*6) * time.Minute)
 		for i := 0; i < 3; i++ {
@@ -797,7 +793,7 @@ func TestDefaultPortScanDoesNotAutoBlockAfterSustainedFindings(t *testing.T) {
 		{"example.com:1021", "example.com:1022", "example.com:1023"},
 		{"example.com:1031", "example.com:1032", "example.com:1033"},
 	}
-	start := time.Now()
+	start := time.Now().Add(-30 * time.Minute)
 	for group, targets := range groups {
 		base := start.Add(time.Duration(group*6) * time.Minute)
 		for i, target := range targets {
@@ -883,5 +879,27 @@ func TestPortScanCanBlockWhenAssignedToDefaultProfile(t *testing.T) {
 	}
 	if got.Score != 80 || got.Threshold != 80 || got.Profile != "default" {
 		t.Fatalf("event score/threshold/profile = %d/%d/%s", got.Score, got.Threshold, got.Profile)
+	}
+}
+
+func TestFutureAndExpiredEventsCannotDisable(t *testing.T) {
+	s, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := s.RecordEvent(state.EventRecord{Kind: "torrent", Score: 100, Profile: "default", Email: "demo", CreatedAt: now.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	f := &firewall.Noop{}
+	p := &fakePanel{}
+	eng := NewEngine(Config{Window: time.Hour, TorrentDisableAfter: 2, TorrentBlockOnFirstHit: true}, s, f, p, nil, nil)
+	for _, at := range []time.Time{now.Add(-24 * time.Hour), now.Add(time.Hour), now} {
+		if err := eng.Handle(context.Background(), logwatch.Event{Time: at, Email: "demo", SourceIP: "198.51.100.2", Kind: logwatch.KindTorrent}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.Blocked) != 1 || len(p.disabled) != 0 {
+		t.Fatalf("blocked %v disabled %v", f.Blocked, p.disabled)
 	}
 }

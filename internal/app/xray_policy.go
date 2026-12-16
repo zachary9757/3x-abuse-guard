@@ -1,6 +1,6 @@
 package app
 
-const XrayPolicySnippet = `3x-ui 3.11.0 (Xray-core v26.10.21) disables the Xray access log by default.
+const XrayPolicySnippet = `3x-ui 3.12.0 (Xray-core v26.11.9) disables the Xray access log by default.
 Enable it with filename access.log and make sure the host-visible path matches:
 
 {
@@ -26,7 +26,7 @@ Add TORRENT if it is not already present. 3x-ui already provides blocked:
   "settings": {}
 }
 
-3x-ui 3.11.0 includes a geoip:private block in direct.settings.finalRules.
+3x-ui 3.12.0 includes a geoip:private block in direct.settings.finalRules.
 Keep that defense-in-depth rule. It does not replace the explicit blocked
 routing rules below because it does not produce the blocked outbound tag.
 
@@ -38,7 +38,7 @@ routing rules below because it does not produce the blocked outbound tag.
   ]
 }
 
-Keep routing.script empty: 3x-ui 3.11.0 refuses scripts beside its mandatory api
+Keep routing.script empty: 3x-ui 3.12.0 refuses scripts beside its mandatory api
 rule and drops incompatible legacy scripts from generated config. Doctor still
 fails closed on nonempty scripts for older/custom deployments. Keep the internal
 api -> api rule first. Replace 3x-ui's existing
@@ -87,8 +87,10 @@ Kernel AmneziaWG bypasses Xray access logs and abuse rules. Doctor fails for
 enabled local kernel-mode inbounds or unreadable AmneziaWG settings. Disable
 kernel mode for guard protection. Run doctor on each actual node as well.
 
-Native TUIC in 3x-ui 3.11.0 uses a password-authenticated loopback SOCKS5 relay
+Native TUIC in 3x-ui 3.12.0 uses a password-authenticated loopback SOCKS5 relay
 with client emails as account users. Doctor requires that authenticated relay;
-older noauth relays still fail. Verify email attribution in real access logs.
-Do not block the loopback relay or treat it as a real source IP.
+older noauth relays still fail. Both TUIC and embedded AmneziaWG can omit
+email in access logs. Verify actual samples before relying on attribution.
+List only verified direct TCP tags in firewall.trusted_inbounds.
+Leave shared proxies and tunnels out. The default list is empty.
 `

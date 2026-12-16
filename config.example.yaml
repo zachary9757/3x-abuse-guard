@@ -9,6 +9,7 @@ panel:
   insecure_skip_verify: false
 
 xray:
+  # panel_access_log: "/container/access.log"  # optional path inside Xray
   access_log: "/var/log/x-ui/access.log"
   torrent_tag: "TORRENT"
   blocked_tag: "blocked"
@@ -36,6 +37,8 @@ detectors:
 
 firewall:
   backend: "iptables"
+  # Host-wide blocks require verified, directly connected TCP inbound tags.
+  trusted_inbounds: []
   chain: "THREEX_ABUSE_GUARD"
   block_minutes: 1440
   bypass_ips:

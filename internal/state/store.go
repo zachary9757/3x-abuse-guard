@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -14,8 +15,11 @@ import (
 )
 
 var (
-	eventsBucket = []byte("events")
-	bansBucket   = []byte("bans")
+	eventsBucket     = []byte("events")
+	bansBucket       = []byte("bans")
+	scoreIndexBucket = []byte("score_index_v1")
+	scoreMetaBucket  = []byte("score_index_meta_v1")
+	scoreSequenceKey = []byte("events_sequence")
 )
 
 type Store struct {
@@ -34,10 +38,16 @@ type EventRecord struct {
 	Inbound   string    `json:"inbound"`
 	Outbound  string    `json:"outbound"`
 	CreatedAt time.Time `json:"created_at"`
+	Observed  bool      `json:"observed,omitempty"`
 	Raw       string    `json:"raw"`
 }
 
 type BanRecord struct {
+	Backend   string    `json:"backend,omitempty"`
+	Chain     string    `json:"chain,omitempty"`
+	Pending   bool      `json:"pending,omitempty"`
+	Inbound   string    `json:"inbound,omitempty"`
+	Kind      string    `json:"kind,omitempty"`
 	IP        string    `json:"ip"`
 	Email     string    `json:"email"`
 	Reason    string    `json:"reason"`
@@ -71,7 +81,7 @@ func (s *Store) init() error {
 		if _, err := tx.CreateBucketIfNotExists(bansBucket); err != nil {
 			return err
 		}
-		return nil
+		return ensureScoreIndex(tx)
 	})
 }
 
@@ -80,6 +90,9 @@ func (s *Store) RecordEvent(rec EventRecord) (EventRecord, error) {
 		rec.CreatedAt = time.Now()
 	}
 	err := s.update(func(tx *bbolt.Tx) error {
+		if err := ensureScoreIndex(tx); err != nil {
+			return err
+		}
 		b := tx.Bucket(eventsBucket)
 		id, err := b.NextSequence()
 		if err != nil {
@@ -90,7 +103,13 @@ func (s *Store) RecordEvent(rec EventRecord) (EventRecord, error) {
 		if err != nil {
 			return err
 		}
-		return b.Put(u64(id), data)
+		if err := b.Put(u64(id), data); err != nil {
+			return err
+		}
+		if err := tx.Bucket(scoreIndexBucket).Put(scoreKey(rec), nil); err != nil {
+			return err
+		}
+		return markScoreSequence(tx)
 	})
 	return rec, err
 }
@@ -112,43 +131,50 @@ func (s *Store) CountEvents(email string, kind string, since time.Time) (int, er
 	return count, err
 }
 
-func (s *Store) SumScores(email string, sourceIP string, profile string, since time.Time) (int, error) {
-	return s.sumScores(email, sourceIP, profile, "", since)
+type ScoreQuery struct {
+	Email, SourceIP, Profile, Kind string
+	Since, Through                 time.Time
+	Observed                       bool
 }
 
-func (s *Store) SumScoresForKind(email string, sourceIP string, profile string, kind string, since time.Time) (int, error) {
-	return s.sumScores(email, sourceIP, profile, kind, since)
-}
-
-func (s *Store) sumScores(email string, sourceIP string, profile string, kind string, since time.Time) (int, error) {
+func (s *Store) SumScores(q ScoreQuery) (int, error) {
 	total := 0
-	err := s.view(func(tx *bbolt.Tx) error {
-		return tx.Bucket(eventsBucket).ForEach(func(_, v []byte) error {
+	query := func(tx *bbolt.Tx) error {
+		if !scoreIndexCurrent(tx) {
+			return errStaleScoreIndex
+		}
+		prefix := scorePrefix(q.Email, q.SourceIP, q.Profile, q.Observed)
+		start := append(append([]byte(nil), prefix...), scoreTime(q.Since)...)
+		end := scoreTime(q.Through)
+		cursor := tx.Bucket(scoreIndexBucket).Cursor()
+		for key, _ := cursor.Seek(start); bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+			if len(key) != len(prefix)+20 {
+				return errStaleScoreIndex
+			}
+			if bytes.Compare(key[len(prefix):len(prefix)+12], end) > 0 {
+				break
+			}
+			v := tx.Bucket(eventsBucket).Get(key[len(key)-8:])
+			if v == nil {
+				return errStaleScoreIndex
+			}
 			var rec EventRecord
 			if err := json.Unmarshal(v, &rec); err != nil {
 				return err
 			}
-			if rec.CreatedAt.Before(since) {
-				return nil
-			}
-			if profile != "" && rec.Profile != profile {
-				return nil
-			}
-			if kind != "" && rec.Kind != kind {
-				return nil
-			}
-			if email != "" {
-				if rec.Email == email {
-					total += rec.Score
-				}
-				return nil
-			}
-			if rec.SourceIP == sourceIP {
+			if q.Kind == "" || rec.Kind == q.Kind {
 				total += rec.Score
 			}
-			return nil
-		})
-	})
+		}
+		return nil
+	}
+	err := s.view(query)
+	if errors.Is(err, errStaleScoreIndex) {
+		if err = s.update(rebuildScoreIndex); err == nil {
+			total = 0
+			err = s.view(query)
+		}
+	}
 	return total, err
 }
 
@@ -177,9 +203,12 @@ func (s *Store) DeleteEventsBefore(cutoff time.Time) (int, error) {
 	}
 	deleted := 0
 	err := s.update(func(tx *bbolt.Tx) error {
+		if err := ensureScoreIndex(tx); err != nil {
+			return err
+		}
 		bucket := tx.Bucket(eventsBucket)
 		cursor := bucket.Cursor()
-		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
 			var rec EventRecord
 			if err := json.Unmarshal(value, &rec); err != nil {
 				return err
@@ -187,12 +216,15 @@ func (s *Store) DeleteEventsBefore(cutoff time.Time) (int, error) {
 			if !rec.CreatedAt.Before(cutoff) {
 				continue
 			}
+			if err := tx.Bucket(scoreIndexBucket).Delete(scoreKeyWithID(rec, key)); err != nil {
+				return err
+			}
 			if err := cursor.Delete(); err != nil {
 				return err
 			}
 			deleted++
 		}
-		return nil
+		return markScoreSequence(tx)
 	})
 	return deleted, err
 }
@@ -219,38 +251,33 @@ func (s *Store) RemoveBan(ip string) error {
 	})
 }
 
+func (s *Store) AllBans() ([]BanRecord, error) {
+	return s.listBans(func(BanRecord) bool { return true })
+}
+
 func (s *Store) ListBans(now time.Time) ([]BanRecord, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	bans := []BanRecord{}
-	err := s.view(func(tx *bbolt.Tx) error {
-		return tx.Bucket(bansBucket).ForEach(func(_, v []byte) error {
-			var rec BanRecord
-			if err := json.Unmarshal(v, &rec); err != nil {
-				return err
-			}
-			if rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now) {
-				bans = append(bans, rec)
-			}
-			return nil
-		})
-	})
-	return bans, err
+	return s.listBans(func(r BanRecord) bool { return r.ExpiresAt.IsZero() || r.ExpiresAt.After(now) })
 }
 
 func (s *Store) ExpiredBans(now time.Time) ([]BanRecord, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	bans := []BanRecord{}
+	return s.listBans(func(r BanRecord) bool { return !r.ExpiresAt.IsZero() && !r.ExpiresAt.After(now) })
+}
+
+func (s *Store) listBans(include func(BanRecord) bool) ([]BanRecord, error) {
+	var bans []BanRecord
 	err := s.view(func(tx *bbolt.Tx) error {
 		return tx.Bucket(bansBucket).ForEach(func(_, v []byte) error {
 			var rec BanRecord
 			if err := json.Unmarshal(v, &rec); err != nil {
 				return err
 			}
-			if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+			if include(rec) {
 				bans = append(bans, rec)
 			}
 			return nil

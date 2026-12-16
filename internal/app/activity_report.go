@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -13,7 +15,13 @@ import (
 	"github.com/zachary9757/3x-abuse-guard/internal/notify"
 )
 
-const activityReportTopN = 5
+const (
+	activityReportTopN = 5
+	maxFailedReports   = 7
+	reportValueLimit   = 128
+	reportActorLimit   = 512
+	otherValues        = "（其他，已达统计上限）"
+)
 
 var reportLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
 
@@ -21,6 +29,8 @@ type activityStats struct {
 	mu           sync.Mutex
 	days         map[string]map[string]*clientActivity
 	outboundTags []string
+	remaining    map[string][]string
+	newest       string
 }
 
 type clientActivity struct {
@@ -37,7 +47,7 @@ type clientActivity struct {
 }
 
 func newActivityStats(torrentTag, blockedTag string) *activityStats {
-	stats := &activityStats{days: map[string]map[string]*clientActivity{}}
+	stats := &activityStats{remaining: make(map[string][]string), days: map[string]map[string]*clientActivity{}}
 	for _, tag := range []string{torrentTag, blockedTag, "CN_BLOCKED", "shared-direct", "direct"} {
 		if tag != "" && !slices.Contains(stats.outboundTags, tag) {
 			stats.outboundTags = append(stats.outboundTags, tag)
@@ -65,11 +75,26 @@ func (s *activityStats) Record(ev logwatch.Event) {
 	defer s.mu.Unlock()
 
 	day := dayKey(ev.Time)
+	if day > s.newest {
+		s.newest = day
+		cutoff := dayKey(ev.Time.AddDate(0, 0, -3))
+		for key := range s.days {
+			if _, retry := s.remaining[key]; key < cutoff && !retry {
+				delete(s.days, key)
+			}
+		}
+	} else if dayKey(ev.Time.AddDate(0, 0, 3)) < s.newest {
+		return
+	}
 	if s.days[day] == nil {
 		s.days[day] = map[string]*clientActivity{}
 	}
+	if len(actor) > 256 || (len(s.days[day]) >= reportActorLimit && s.days[day][actor] == nil) {
+		actor = otherValues
+	}
 	stats := s.days[day][actor]
 	if stats == nil {
+		actor = strings.Clone(actor)
 		stats = &clientActivity{
 			Actor:     actor,
 			SourceIPs: map[string]int{},
@@ -149,10 +174,42 @@ func formatOutboundCounts(counts map[string]int, outboundTags []string) string {
 	return strings.Join(items, ", ")
 }
 
+// A partial send keeps only unconfirmed chunks. New arrivals for that date
+// are accumulated separately and sent after the remaining chunks.
+func (s *activityStats) pendingChunks(key string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.remaining[key]
+}
+
+func (s *activityStats) keepRemainder(key string, chunks []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.days[key] == nil {
+		s.days[key] = map[string]*clientActivity{}
+	}
+	s.markFailed(key, chunks)
+}
+
+// An empty slice marks a whole day awaiting retry. Called under s.mu.
+func (s *activityStats) markFailed(key string, chunks []string) {
+	s.remaining[key] = chunks
+	if len(s.remaining) > maxFailedReports {
+		oldest := key
+		for date := range s.remaining {
+			oldest = min(oldest, date)
+		}
+		delete(s.remaining, oldest)
+		delete(s.days, oldest)
+		log.Printf("daily access report retry limit reached, dropping date %s", oldest)
+	}
+}
+
 func (s *activityStats) takeDay(key string) map[string]*clientActivity {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	clients := s.days[key]
+	delete(s.remaining, key)
 	delete(s.days, key)
 	return clients
 }
@@ -162,6 +219,10 @@ func (s *activityStats) restoreDay(key string, clients map[string]*clientActivit
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for actor, recent := range s.days[key] {
+		if len(clients) >= reportActorLimit && clients[actor] == nil {
+			actor = otherValues
+			recent.Actor = actor
+		}
 		if previous := clients[actor]; previous != nil {
 			previous.merge(recent)
 		} else {
@@ -169,6 +230,7 @@ func (s *activityStats) restoreDay(key string, clients map[string]*clientActivit
 		}
 	}
 	s.days[key] = clients
+	s.markFailed(key, nil)
 }
 
 func (a *clientActivity) merge(other *clientActivity) {
@@ -189,7 +251,7 @@ func (a *clientActivity) merge(other *clientActivity) {
 
 func addCounts(counts, other map[string]int) {
 	for value, count := range other {
-		counts[value] += count
+		addValue(counts, value, count)
 	}
 }
 
@@ -222,14 +284,28 @@ func (a *App) sendDailyAccessReport(ctx context.Context, day time.Time) error {
 		return nil
 	}
 	key := dayKey(day)
+	pending := a.activity.pendingChunks(key)
+	for i, chunk := range pending {
+		if err := notify.SendText(ctx, a.notifier, chunk); err != nil {
+			a.activity.keepRemainder(key, pending[i:])
+			return err
+		}
+	}
 	clients := a.activity.takeDay(key)
 	if len(clients) == 0 {
 		return nil
 	}
 	text := formatActivityReport(key, clients, a.activity.outboundTags)
-	if err := notify.SendText(ctx, a.notifier, text); err != nil {
-		a.activity.restoreDay(key, clients)
-		return err
+	chunks := notify.TelegramChunks(text)
+	for i, chunk := range chunks {
+		if err := notify.SendText(ctx, a.notifier, chunk); err != nil {
+			if i == 0 {
+				a.activity.restoreDay(key, clients)
+			} else {
+				a.activity.keepRemainder(key, chunks[i:])
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -238,15 +314,19 @@ func (a *App) sendPendingAccessReports(ctx context.Context, through time.Time) e
 	if a == nil || a.activity == nil {
 		return nil
 	}
+	var failures []error
 	for _, day := range a.activity.DaysThrough(through) {
 		if err := a.sendDailyAccessReport(ctx, day); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("%s: %w", dayKey(day), err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (a *App) runAccessReports(ctx context.Context) {
+	if a.activity == nil {
+		return
+	}
 	timer := time.NewTimer(timeUntilNextMidnight(time.Now()))
 	defer timer.Stop()
 	for {
@@ -256,6 +336,8 @@ func (a *App) runAccessReports(ctx context.Context) {
 		case now := <-timer.C:
 			if err := a.sendPendingAccessReports(ctx, reportDayFor(now)); err != nil {
 				a.Logger.Printf("daily access report failed: %v", err)
+				timer.Reset(min(timeUntilNextMidnight(time.Now()), 15*time.Minute))
+				continue
 			}
 			timer.Reset(timeUntilNextMidnight(time.Now()))
 		}
@@ -293,7 +375,17 @@ func increment(counts map[string]int, value string) {
 	if value == "" {
 		return
 	}
-	counts[value]++
+	addValue(counts, value, 1)
+}
+func addValue(counts map[string]int, value string, n int) {
+	if counts[value] == 0 {
+		if len(counts) >= reportValueLimit || len(value) > 512 {
+			value = otherValues
+		} else {
+			value = strings.Clone(value)
+		}
+	}
+	counts[value] += n
 }
 
 func clock(t time.Time) string {

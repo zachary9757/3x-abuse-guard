@@ -3,6 +3,7 @@ package logwatch
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -18,18 +19,20 @@ const (
 )
 
 type Event struct {
-	Time     time.Time
-	SourceIP string
-	Target   string
-	Network  string
-	Inbound  string
-	Outbound string
-	Email    string
-	Raw      string
-	Kind     EventKind
+	Time            time.Time
+	SourceIP        string
+	SourceNetwork   string
+	UntrustedSource bool
+	Target          string
+	Network         string
+	Inbound         string
+	Outbound        string
+	Email           string
+	Raw             string
+	Kind            EventKind
 }
 
-var accessLogPattern = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? from (.+?) accepted ([^:]+):(.+?) \[(.+?)\s+(?:>>|->|==>)\s+(.+?)\](?: email: (.*))?$`)
+var accessLogPattern = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) from (.+?) accepted ([^:]+):(.+?) \[(.+?)\s+(?:>>|->|==>)\s+(.+?)\](?: email: (.*))?$`)
 
 func ParseLine(line string, torrentTag string, blockedTag string) (Event, bool) {
 	line = strings.TrimSpace(line)
@@ -40,10 +43,16 @@ func ParseLine(line string, torrentTag string, blockedTag string) (Event, bool) 
 
 	ts, err := time.ParseInLocation("2006/01/02 15:04:05", m[1], time.Local)
 	if err != nil {
-		ts = time.Now()
+		return Event{}, false
 	}
-	src, err := sourceIP(m[2])
-	if err != nil {
+	source := strings.TrimSpace(m[2])
+	sourceNetwork := ""
+	if strings.HasPrefix(source, "tcp:") || strings.HasPrefix(source, "udp:") {
+		sourceNetwork, source, _ = strings.Cut(source, ":")
+	}
+	src, err := sourceIP(source)
+	email := strings.TrimSpace(m[7])
+	if err != nil && email == "" {
 		return Event{}, false
 	}
 
@@ -59,31 +68,36 @@ func ParseLine(line string, torrentTag string, blockedTag string) (Event, bool) 
 	}
 
 	return Event{
-		Time:     ts,
-		SourceIP: src,
-		Target:   strings.TrimSpace(m[4]),
-		Network:  strings.TrimSpace(m[3]),
-		Inbound:  strings.TrimSpace(m[5]),
-		Outbound: outbound,
-		Email:    strings.TrimSpace(m[7]),
-		Raw:      line,
-		Kind:     kind,
+		Time:          ts,
+		SourceIP:      src,
+		SourceNetwork: sourceNetwork,
+		Target:        strings.TrimSpace(m[4]),
+		Network:       strings.TrimSpace(m[3]),
+		Inbound:       strings.TrimSpace(m[5]),
+		Outbound:      outbound,
+		Email:         email,
+		Raw:           line,
+		Kind:          kind,
 	}, true
 }
 
 func sourceIP(value string) (string, error) {
-	value = strings.TrimPrefix(value, "tcp:")
-	value = strings.TrimPrefix(value, "udp:")
+	var host string
 	if host, _, err := net.SplitHostPort(value); err == nil {
-		return strings.Trim(host, "[]"), nil
+		return canonicalIP(host)
 	}
 	lastColon := strings.LastIndex(value, ":")
 	if lastColon <= 0 {
 		return "", fmt.Errorf("missing source port")
 	}
-	host := strings.Trim(value[:lastColon], "[]")
-	if net.ParseIP(host) == nil {
+	host = strings.Trim(value[:lastColon], "[]")
+	return canonicalIP(host)
+}
+
+func canonicalIP(host string) (string, error) {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
 		return "", fmt.Errorf("invalid source ip: %s", host)
 	}
-	return host, nil
+	return addr.Unmap().String(), nil
 }

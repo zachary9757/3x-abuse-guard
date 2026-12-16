@@ -30,10 +30,12 @@ BINARY_BACKUP=""
 CONFIG_BACKUP=""
 ENV_BACKUP=""
 SERVICE_BACKUP=""
+WRAPPER_BACKUP=""
 BINARY_CREATED=0
 CONFIG_CREATED=0
 ENV_CREATED=0
 SERVICE_CREATED=0
+WRAPPER_CREATED=0
 SERVICE_WAS_ACTIVE=0
 SERVICE_WAS_ENABLED=0
 
@@ -202,6 +204,7 @@ parse_args() {
 }
 
 validate_args() {
+  [ "$CONFIG_DIR" = "/etc/3x-abuse-guard" ] || die "CONFIG_DIR 必须为 /etc/3x-abuse-guard，systemd 单元和辅助命令使用此固定配置路径"
   case "$AUTH_MODE" in
     auto|token|login) ;;
     *) die "--auth-mode 只能是 auto、token 或 login" ;;
@@ -291,27 +294,40 @@ ensure_go() {
     return
   fi
 
-  local arch url tmp
+  local arch url tmp filename checksum metadata
+  tmp="$1"
   arch="$(detect_arch)"
   case "$arch" in
     amd64|arm64|386) ;;
     *) die "源码构建需要 Go，但当前架构 $arch 不支持自动安装 Go。请手动安装 Go 1.22+ 后重试。" ;;
   esac
 
-  url="https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz"
-  tmp="$(mktemp -d)"
-  log "安装 Go ${GO_VERSION} 到 /usr/local/go"
-  curl -fL "$url" -o "$tmp/go.tar.gz"
-  rm -rf /usr/local/go
-  tar -C /usr/local -xzf "$tmp/go.tar.gz"
-  export PATH="/usr/local/go/bin:$PATH"
-  go_ok || die "Go 安装后仍不可用"
+  filename="go${GO_VERSION}.linux-${arch}.tar.gz"
+  url="https://go.dev/dl/${filename}"
+  metadata="$tmp/go-releases.json"
+  curl -fL 'https://go.dev/dl/?mode=json&include=all' -o "$metadata" || return 2
+  checksum="$(awk -v name="$filename" '
+    /"filename":/ { file=$2; gsub(/[",]/, "", file) }
+    file == name && /"sha256":/ { hash=$2; gsub(/[",]/, "", hash); print hash; exit }
+  ' "$metadata")"
+  [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "官方 Go 下载目录缺少 ${filename} 的 SHA256"
+  log "下载 Go ${GO_VERSION} 到临时构建目录（不修改系统 Go）"
+  curl -fL "$url" -o "$tmp/go.tar.gz" || return 2
+  verify_sha256 "$tmp/go.tar.gz" "$checksum" || return 2
+  tar -C "$tmp" -xzf "$tmp/go.tar.gz" || return 2
+  export PATH="$tmp/go/bin:$PATH"
+  go_ok || die "临时 Go 工具链不可用或低于 1.22"
 }
 
 download_release_binary() {
-  local arch tmp url archive bin checksum_url checksum_file expected
+  (trap - ERR; download_release_binary_in_temp "$@")
+}
+
+download_release_binary_in_temp() {
+  local arch url archive bin checksum_url checksum_file expected
   arch="$(detect_arch)"
-  tmp="$(mktemp -d)"
+  tmp="$(mktemp -d)" || return 2
+  trap 'rm -rf "$tmp"' EXIT
 
   if [ -n "$ASSET_URL" ]; then
     url="$ASSET_URL"
@@ -346,16 +362,17 @@ download_release_binary() {
       return 1
     fi
   fi
-  verify_sha256 "$archive" "$expected"
+  verify_sha256 "$archive" "$expected" || return 2
 
-  tar -xzf "$archive" -C "$tmp"
+  tar -xzf "$archive" -C "$tmp" || return 2
   bin="$(find "$tmp" -type f -name 3x-abuse-guard -perm -111 | head -n 1)"
   if [ -z "$bin" ]; then
     warn "release 包里没有找到可执行文件，将回退到源码构建"
     return 1
   fi
 
-  install -m 0755 "$bin" "$INSTALL_DIR/3x-abuse-guard"
+  "$bin" help >/dev/null || return 2
+  install -m 0755 "$bin" "$INSTALL_DIR/3x-abuse-guard" || return 2
   log "已安装二进制：$INSTALL_DIR/3x-abuse-guard"
   return 0
 }
@@ -370,24 +387,31 @@ verify_sha256() {
   elif has_cmd shasum; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    die "缺少 sha256sum 或 shasum，无法验证 release 包"
+    err "缺少 sha256sum 或 shasum，无法验证下载包"
+    return 2
   fi
   actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
   if [ "$actual" != "$expected" ]; then
-    die "release 包 SHA256 校验失败"
+    err "下载包 SHA256 校验失败"
+    return 2
   fi
 }
 
 build_from_source() {
-  local tmp ref
+  (trap - ERR; build_from_source_in_temp "$@")
+}
+
+build_from_source_in_temp() {
+  local ref
+  tmp="$(mktemp -d)" || return 2
+  trap 'rm -rf "$tmp"' EXIT
   ensure_base_deps
   if ! has_cmd git; then
     log "安装 git"
     install_packages git
   fi
-  ensure_go
+  ensure_go "$tmp" || return 2
 
-  tmp="$(mktemp -d)"
   log "从源码构建 ${REPO}"
   git clone --depth 1 "https://github.com/${REPO}.git" "$tmp/repo"
   if [ "$VERSION" != "latest" ]; then
@@ -396,11 +420,13 @@ build_from_source() {
     git -C "$tmp/repo" checkout "$ref"
   fi
   (cd "$tmp/repo" && go build -o "$tmp/3x-abuse-guard" ./cmd/3x-abuse-guard)
+  "$tmp/3x-abuse-guard" help >/dev/null
   install -m 0755 "$tmp/3x-abuse-guard" "$INSTALL_DIR/3x-abuse-guard"
   log "源码构建完成：$INSTALL_DIR/3x-abuse-guard"
 }
 
 install_binary() {
+  local download_status
   mkdir -p "$INSTALL_DIR"
   if [ -f "$INSTALL_DIR/3x-abuse-guard" ]; then
     BINARY_BACKUP="$(mktemp)"
@@ -408,8 +434,16 @@ install_binary() {
   else
     BINARY_CREATED=1
   fi
-  if [ "$FORCE_BUILD" -eq 0 ] && download_release_binary; then
-    return
+  if [ "$FORCE_BUILD" -eq 0 ]; then
+    if download_release_binary; then
+      return
+    else
+      download_status=$?
+      if [ "$download_status" -ne 1 ]; then
+        err "release 包校验或解压失败，已停止安装"
+        return 1
+      fi
+    fi
   fi
   build_from_source
 }
@@ -562,6 +596,7 @@ firewall:
   backend: "$FIREWALL_BACKEND"
   chain: "THREEX_ABUSE_GUARD"
   block_minutes: 1440
+  trusted_inbounds: []
   bypass_ips:
     - "127.0.0.1"
     - "::1"
@@ -642,6 +677,12 @@ EOF
 
 install_cli_wrapper() {
   local wrapper="$INSTALL_DIR/3x-abuse-guardctl"
+  if [ -f "$wrapper" ]; then
+    WRAPPER_BACKUP="$(mktemp)"
+    cp -p "$wrapper" "$WRAPPER_BACKUP"
+  else
+    WRAPPER_CREATED=1
+  fi
   cat >"$wrapper" <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -683,7 +724,7 @@ start_service() {
   if systemctl is-active --quiet 3x-abuse-guard; then
     systemctl enable 3x-abuse-guard
     systemctl restart 3x-abuse-guard
-    systemctl is-active --quiet 3x-abuse-guard
+    verify_service_stable
     systemctl status 3x-abuse-guard --no-pager
     return
   fi
@@ -693,15 +734,34 @@ start_service() {
   fi
   systemctl enable 3x-abuse-guard
   systemctl start 3x-abuse-guard
-  systemctl is-active --quiet 3x-abuse-guard
+  verify_service_stable
   systemctl status 3x-abuse-guard --no-pager
+}
+
+verify_service_stable() {
+  local pid restarts later_pid later_restarts
+  systemctl is-active --quiet 3x-abuse-guard
+  pid="$(systemctl show -P MainPID 3x-abuse-guard)"
+  restarts="$(systemctl show -P NRestarts 3x-abuse-guard)"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { err "服务启动后没有运行进程"; return 1; }
+  [[ "$restarts" =~ ^[0-9]+$ ]] || { err "无法读取服务重启计数"; return 1; }
+  sleep 3
+  systemctl is-active --quiet 3x-abuse-guard
+  later_pid="$(systemctl show -P MainPID 3x-abuse-guard)"
+  later_restarts="$(systemctl show -P NRestarts 3x-abuse-guard)"
+  [ "$pid" = "$later_pid" ] && [ "$restarts" = "$later_restarts" ] || { err "服务启动后进程或重启计数发生变化，请检查 journalctl -u 3x-abuse-guard"; return 1; }
 }
 
 restore_file() {
   local backup="$1"
   local destination="$2"
   if [ -n "$backup" ] && [ -f "$backup" ]; then
-    cp -p "$backup" "$destination"
+    local staged
+    staged="$(mktemp "$destination.restore.XXXXXX")" || return 1
+    if ! cp -p "$backup" "$staged" || ! mv -f "$staged" "$destination"; then
+      rm -f "$staged"
+      return 1
+    fi
   fi
 }
 
@@ -713,10 +773,12 @@ rollback_install() {
   restore_file "$CONFIG_BACKUP" "$CONFIG_DIR/config.yaml"
   restore_file "$ENV_BACKUP" "$CONFIG_DIR/env"
   restore_file "$SERVICE_BACKUP" /etc/systemd/system/3x-abuse-guard.service
+  restore_file "$WRAPPER_BACKUP" "$INSTALL_DIR/3x-abuse-guardctl"
   [ "$BINARY_CREATED" -eq 0 ] || rm -f "$INSTALL_DIR/3x-abuse-guard"
   [ "$CONFIG_CREATED" -eq 0 ] || rm -f "$CONFIG_DIR/config.yaml"
   [ "$ENV_CREATED" -eq 0 ] || rm -f "$CONFIG_DIR/env"
   [ "$SERVICE_CREATED" -eq 0 ] || rm -f /etc/systemd/system/3x-abuse-guard.service
+  [ "$WRAPPER_CREATED" -eq 0 ] || rm -f "$INSTALL_DIR/3x-abuse-guardctl"
   if has_cmd systemctl; then
     systemctl daemon-reload || true
     if [ "$SERVICE_WAS_ENABLED" -eq 1 ]; then
@@ -738,6 +800,7 @@ finish_install() {
   [ -z "$CONFIG_BACKUP" ] || rm -f "$CONFIG_BACKUP"
   [ -z "$ENV_BACKUP" ] || rm -f "$ENV_BACKUP"
   [ -z "$SERVICE_BACKUP" ] || rm -f "$SERVICE_BACKUP"
+  [ -z "$WRAPPER_BACKUP" ] || rm -f "$WRAPPER_BACKUP"
   trap - ERR
 }
 
@@ -759,12 +822,14 @@ print_next_steps() {
 安装完成。
 
 下一步：
-1. 确认 3x-ui 3.11.0 master 和所有节点版本一致，Token 使用 admin scope、routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG，并在各实际节点检查 Xray 运行状态、Native TUIC 归属、access log、TORRENT/blocked 出站、routing 规则和 sniffing。
+1. 确认 3x-ui 3.12.0 master 和所有节点版本一致，Token 使用 admin scope、routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG，并在各实际节点检查 Xray 运行状态、Native TUIC 的实际日志身份、access log、TORRENT/blocked 出站、routing 规则和 sniffing。
    查看配置片段：
      3x-abuse-guard print-xray-policy
 
 2. 运行检查：
      3x-abuse-guardctl doctor
+
+   若要对主机 IP 实施防火墙处罚，请先在 $CONFIG_DIR/config.yaml 的 firewall.trusted_inbounds 中主动配置可信入站。默认空列表不会启用此类处罚。
 
 3. 查看运行状态：
      systemctl status 3x-abuse-guard --no-pager

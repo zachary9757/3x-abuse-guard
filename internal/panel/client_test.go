@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -42,6 +43,237 @@ func TestDisableClient(t *testing.T) {
 	}
 	if len(disabled["emails"]) != 1 || disabled["emails"][0] != "alice" {
 		t.Fatalf("unexpected disable request: %#v", disabled)
+	}
+}
+
+func TestLoginRefreshesCSRFAndRetriesExpiredSession(t *testing.T) {
+	logins, requests := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/base/csrf-token":
+			if logins == 0 {
+				http.SetCookie(w, &http.Cookie{Name: "session", Value: "anonymous"})
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": "prelogin"})
+				return
+			}
+			cookie, err := r.Cookie("session")
+			if err != nil || cookie.Value != "authenticated" {
+				http.Error(w, "wrong session", http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": "postlogin"})
+		case "/base/login":
+			if r.Header.Get("X-CSRF-Token") != "prelogin" && logins == 0 {
+				http.Error(w, "wrong login csrf", http.StatusForbidden)
+				return
+			}
+			logins++
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "authenticated"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/base/panel/api/clients/bulkDisable":
+			requests++
+			if r.Header.Get("X-CSRF-Token") != "postlogin" {
+				http.Error(w, "stale csrf", http.StatusForbidden)
+				return
+			}
+			if requests == 2 {
+				http.Error(w, "expired", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"changed": 1}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := NewWithLogin(server.URL+"/base", "admin", "secret", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if logins != 2 || requests != 3 {
+		t.Fatalf("logins=%d requests=%d, want 2 and 3", logins, requests)
+	}
+}
+
+func TestLoginCSRFRefreshFailureClearsCache(t *testing.T) {
+	csrfCalls, logins, mutations := 0, 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/csrf-token":
+			csrfCalls++
+			if csrfCalls == 2 {
+				http.Error(w, "refresh failed", http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": "csrf"})
+		case "/login":
+			logins++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/panel/api/clients/bulkDisable":
+			mutations++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"changed": 1}})
+		}
+	}))
+	defer server.Close()
+	client, err := NewWithLogin(server.URL, "admin", "secret", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err == nil {
+		t.Fatal("expected csrf refresh failure")
+	}
+	if client.loggedIn || client.csrfToken != "" || mutations != 0 {
+		t.Fatal("failed refresh retained ready state or mutated")
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if logins != 2 || csrfCalls != 4 {
+		t.Fatalf("logins=%d csrfCalls=%d, want 2 and 4", logins, csrfCalls)
+	}
+}
+
+func TestLoginWithoutCSRFEndpoint(t *testing.T) {
+	csrfCalls, logins := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/csrf-token":
+			csrfCalls++
+			http.NotFound(w, r)
+		case "/login":
+			logins++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/panel/api/clients/bulkDisable":
+			if r.Header.Get("X-CSRF-Token") != "" {
+				t.Error("unexpected csrf header")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"changed": 1}})
+		}
+	}))
+	defer server.Close()
+	client, err := NewWithLogin(server.URL, "admin", "secret", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if csrfCalls != 1 || logins != 1 {
+		t.Fatalf("csrfCalls=%d logins=%d, want 1 each", csrfCalls, logins)
+	}
+}
+
+func TestClientDisabledStrictEnable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obj  any
+		want bool
+		fail bool
+	}{
+		{"disabled", map[string]any{"client": map[string]any{"enable": false}}, true, false},
+		{"enabled", map[string]any{"client": map[string]any{"enable": true}}, false, false},
+		{"missing client", map[string]any{}, false, true},
+		{"missing enable", map[string]any{"client": map[string]any{}}, false, true},
+		{"string enable", map[string]any{"client": map[string]any{"enable": "false"}}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.EscapedPath() != "/panel/api/clients/get/a%2Fb@example.com" {
+					t.Errorf("unexpected escaped path: %s", r.URL.EscapedPath())
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": tc.obj})
+			}))
+			defer server.Close()
+			client, err := New(server.URL, "secret", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.ClientDisabled(context.Background(), "a/b@example.com")
+			if (err != nil) != tc.fail || (!tc.fail && got != tc.want) {
+				t.Fatalf("disabled=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestBearerForbiddenDoesNotLoginOrFallBack(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Error("missing bearer")
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer server.Close()
+	client, err := New(server.URL, "secret", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("want forbidden, got %v", err)
+	}
+	if len(paths) != 1 || paths[0] != "/panel/api/clients/bulkDisable" {
+		t.Fatalf("unexpected requests: %v", paths)
+	}
+}
+
+func TestLoginForbiddenRetriesOnceWithoutLegacyFallback(t *testing.T) {
+	logins, mutations, legacy := 0, 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/csrf-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": "csrf"})
+		case "/login":
+			logins++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/panel/api/clients/bulkDisable":
+			mutations++
+			http.Error(w, "denied", http.StatusForbidden)
+		default:
+			legacy++
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := NewWithLogin(server.URL, "admin", "secret", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DisableClient(context.Background(), "alice"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("want forbidden, got %v", err)
+	}
+	if logins != 2 || mutations != 2 || legacy != 0 {
+		t.Fatalf("logins=%d mutations=%d legacy=%d", logins, mutations, legacy)
+	}
+}
+
+func TestDisableClientOnlyFallsBackOnNotFound(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				http.Error(w, "failure", status)
+			}))
+			defer server.Close()
+			client, err := New(server.URL, "secret", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.DisableClient(context.Background(), "alice"); err == nil {
+				t.Fatal("expected failure")
+			}
+			if requests != 1 {
+				t.Fatalf("requests=%d, want one", requests)
+			}
+		})
 	}
 }
 
@@ -300,5 +532,22 @@ func TestInsecureSkipVerifyAllowsSelfSignedHTTPS(t *testing.T) {
 	}
 	if _, err := client.GetConfigJSON(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientDotEmailUsesQueryAlias(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/prefix/panel/api/clients/get" || r.URL.Query().Get("email") != ".." {
+			t.Errorf("bad alias %s", r.URL)
+		}
+		w.Write([]byte(`{"success":true,"obj":{"client":{"enable":false}}}`))
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/prefix", "token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off, err := c.ClientDisabled(context.Background(), ".."); !off || err != nil {
+		t.Fatalf("%t %v", off, err)
 	}
 }

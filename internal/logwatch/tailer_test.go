@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +44,45 @@ func TestTailerReadsAppendedLinesAndTruncate(t *testing.T) {
 	case <-errCh:
 	case <-time.After(time.Second):
 		t.Fatal("tailer did not stop")
+	}
+}
+
+func TestTailerStartAtEndSkipsInitialPartialLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(path, []byte("old\ninitial-part"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines := make(chan string, 10)
+	go func() {
+		_ = (Tailer{Path: path, PollEvery: 10 * time.Millisecond, StartAtEnd: true}).Follow(ctx, lines)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if err := appendFile(path, "-rest\nnew\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitLine(t, lines); got != "new\n" {
+		t.Fatalf("line = %q", got)
+	}
+	select {
+	case got := <-lines:
+		t.Fatalf("unexpected line = %q", got)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestTailerSkipsOversizedLineAndContinues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 2<<20)+"\nnext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines := make(chan string, 10)
+	go func() { _ = (Tailer{Path: path, PollEvery: 10 * time.Millisecond}).Follow(ctx, lines) }()
+	if got := waitLine(t, lines); got != "next\n" {
+		t.Fatalf("line = %q", got)
 	}
 }
 

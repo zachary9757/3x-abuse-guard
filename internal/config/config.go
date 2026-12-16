@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -40,18 +42,20 @@ type PanelConfig struct {
 }
 
 type XrayConfig struct {
-	AccessLog  string `yaml:"access_log"`
-	TorrentTag string `yaml:"torrent_tag"`
-	BlockedTag string `yaml:"blocked_tag"`
+	PanelAccessLog string `yaml:"panel_access_log,omitempty"`
+	AccessLog      string `yaml:"access_log"`
+	TorrentTag     string `yaml:"torrent_tag"`
+	BlockedTag     string `yaml:"blocked_tag"`
 }
 
 type DetectorsConfig = detector.Config
 
 type FirewallConfig struct {
-	Backend      string   `yaml:"backend"`
-	Chain        string   `yaml:"chain"`
-	BlockMinutes int      `yaml:"block_minutes"`
-	BypassIPs    []string `yaml:"bypass_ips"`
+	TrustedInbounds []string `yaml:"trusted_inbounds"`
+	Backend         string   `yaml:"backend"`
+	Chain           string   `yaml:"chain"`
+	BlockMinutes    int      `yaml:"block_minutes"`
+	BypassIPs       []string `yaml:"bypass_ips"`
 }
 
 type PolicyConfig struct {
@@ -173,8 +177,47 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil && err != io.EOF {
 		return cfg, err
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return cfg, err
+		}
+		return cfg, errors.New("unexpected second YAML document")
+	}
+	// Map values are replaced during YAML decoding, so restore only omitted fields
+	// of the built-in profiles. A new profile retains zero values for omissions.
+	var overrides struct {
+		Policy struct {
+			Profiles map[string]struct {
+				NotifyScore        *int `yaml:"notify_score"`
+				BlockIPScore       *int `yaml:"block_ip_score"`
+				DisableClientScore *int `yaml:"disable_client_score"`
+			} `yaml:"profiles"`
+		} `yaml:"policy"`
+	}
+	if err := yaml.Unmarshal(data, &overrides); err != nil {
+		return cfg, err
+	}
+	defaults := Default().Policy.Profiles
+	for name, fields := range overrides.Policy.Profiles {
+		profile := cfg.Policy.Profiles[name]
+		if base, ok := defaults[name]; ok {
+			if fields.NotifyScore == nil {
+				profile.NotifyScore = base.NotifyScore
+			}
+			if fields.BlockIPScore == nil {
+				profile.BlockIPScore = base.BlockIPScore
+			}
+			if fields.DisableClientScore == nil {
+				profile.DisableClientScore = base.DisableClientScore
+			}
+			cfg.Policy.Profiles[name] = profile
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -183,6 +226,32 @@ func Load(path string) (Config, error) {
 }
 
 func (c *Config) Validate() error {
+	if c.Policy.Profiles == nil {
+		return errors.New("policy.profiles cannot be null")
+	}
+	if _, ok := c.Policy.Profiles["default"]; !ok {
+		return errors.New("policy.profiles.default is required")
+	}
+	for _, item := range []struct {
+		name    string
+		value   int
+		enabled bool
+	}{
+		{"torrent.score", c.Detectors.Torrent.Score, c.Detectors.Torrent.Enabled},
+		{"blocked.score", c.Detectors.Blocked.Score, c.Detectors.Blocked.Enabled},
+		{"port_scan.window_minutes", c.Detectors.PortScan.WindowMinutes, c.Detectors.PortScan.Enabled},
+		{"port_scan.distinct_ports", c.Detectors.PortScan.DistinctPorts, c.Detectors.PortScan.Enabled},
+		{"port_scan.score", c.Detectors.PortScan.Score, c.Detectors.PortScan.Enabled},
+		{"port_scan.cooldown_minutes", c.Detectors.PortScan.CooldownMinutes, c.Detectors.PortScan.Enabled},
+		{"connection_rate.window_minutes", c.Detectors.ConnectionRate.WindowMinutes, c.Detectors.ConnectionRate.Enabled},
+		{"connection_rate.max_connections", c.Detectors.ConnectionRate.MaxConnections, c.Detectors.ConnectionRate.Enabled},
+		{"connection_rate.score", c.Detectors.ConnectionRate.Score, c.Detectors.ConnectionRate.Enabled},
+		{"connection_rate.cooldown_minutes", c.Detectors.ConnectionRate.CooldownMinutes, c.Detectors.ConnectionRate.Enabled},
+	} {
+		if item.value < 0 || (item.enabled && item.value == 0) {
+			return fmt.Errorf("detectors.%s must be positive when enabled and never negative", item.name)
+		}
+	}
 	if c.Panel.BaseURL == "" {
 		return errors.New("panel.base_url is required")
 	}
@@ -233,6 +302,11 @@ func (c *Config) Validate() error {
 	if c.Firewall.BlockMinutes <= 0 {
 		return errors.New("firewall.block_minutes must be positive")
 	}
+	for _, tag := range c.Firewall.TrustedInbounds {
+		if tag == "" || tag == "api" {
+			return errors.New("firewall.trusted_inbounds requires explicit user inbound tags")
+		}
+	}
 	for _, item := range c.Firewall.BypassIPs {
 		if net.ParseIP(item) != nil {
 			continue
@@ -264,12 +338,22 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("policy.profiles.%s scores must not be negative", name)
 		}
 	}
+	if profile := c.Policy.Profiles["observe"]; profile.BlockIPScore > 0 || profile.DisableClientScore > 0 {
+		return errors.New("policy.profiles.observe cannot block IPs or disable clients")
+	}
 	for assignmentType, assignments := range map[string]map[string]string{
 		"emails":   c.Policy.Assignments.Emails,
 		"inbounds": c.Policy.Assignments.Inbounds,
 		"traffic":  c.Policy.Assignments.Traffic,
 	} {
 		for key, profile := range assignments {
+			if assignmentType == "traffic" {
+				switch key {
+				case "torrent", "blocked", "port_scan", "connection_rate":
+				default:
+					return fmt.Errorf("policy.assignments.traffic contains unknown key %q", key)
+				}
+			}
 			if _, ok := c.Policy.Profiles[profile]; !ok {
 				return fmt.Errorf("policy.assignments.%s.%s references unknown profile %q", assignmentType, key, profile)
 			}

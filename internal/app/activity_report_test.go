@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -271,4 +272,114 @@ func pendingActivityReport(stats *activityStats, day time.Time) (string, bool) {
 		return "", false
 	}
 	return formatActivityReport(key, clients, stats.outboundTags), true
+}
+
+func TestStatsBoundedCardinalityAndDays(t *testing.T) {
+	stats := newActivityStats("bt", "blocked")
+	day := time.Now()
+	for d := 0; d < 10; d++ {
+		for i := 0; i < 1000; i++ {
+			stats.Record(logwatch.Event{Time: day.AddDate(0, 0, d), Email: "alice", Target: fmt.Sprintf("host%d:80", i)})
+		}
+	}
+	if len(stats.days) > 4 {
+		t.Fatalf("stored %d days", len(stats.days))
+	}
+	for _, clients := range stats.days {
+		c := clients["alice"]
+		if len(c.Targets) > 129 || c.Requests != 1000 || c.Targets[otherValues] != 872 {
+			t.Fatalf("cardinality or total %d, %d", len(c.Targets), c.Requests)
+		}
+	}
+}
+
+func TestPartialReportResumeDoesNotStarveTomorrow(t *testing.T) {
+	stats := newActivityStats("bt", "blocked")
+	day := time.Now()
+	for i := 0; i < 40; i++ {
+		stats.Record(logwatch.Event{Time: day, Email: fmt.Sprintf("client%04d", i), Target: strings.Repeat("x", 128)})
+	}
+	next := day.AddDate(0, 0, 1)
+	stats.Record(logwatch.Event{Time: next, Email: "later-day"})
+	var sent []string
+	notifier := &captureTextNotifier{}
+	notifier.onSend = func() error {
+		if notifier.calls == 2 {
+			return errors.New("test interruption")
+		}
+		sent = append(sent, notifier.text)
+		return nil
+	}
+	a := &App{activity: stats, notifier: notifier}
+	if err := a.sendPendingAccessReports(context.Background(), next); err == nil {
+		t.Fatal("missing failure")
+	}
+	if !strings.Contains(strings.Join(sent, ""), "later-day") {
+		t.Fatal("later date blocked")
+	}
+	if err := a.sendPendingAccessReports(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	combined := strings.Join(sent, "")
+	for i := 0; i < 40; i++ {
+		if strings.Count(combined, fmt.Sprintf("client%04d", i)) != 1 {
+			t.Fatalf("lost or repeated client %d", i)
+		}
+	}
+	if len(stats.DaysThrough(next)) != 0 {
+		t.Fatal("stale partial report")
+	}
+}
+
+func TestFailedReportSurvivesRawRetention(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			stats := newActivityStats("bt", "blocked")
+			day := startOfDay(time.Now())
+			for i := 0; i < 40; i++ {
+				stats.Record(logwatch.Event{Time: day, Email: fmt.Sprintf("client%04d", i), Target: strings.Repeat("x", 128)})
+			}
+			var sent strings.Builder
+			n := &captureTextNotifier{}
+			n.onSend = func() error {
+				if n.calls == failAt {
+					return errors.New("outage")
+				}
+				sent.WriteString(n.text)
+				return nil
+			}
+			a := &App{activity: stats, notifier: n}
+			if err := a.sendPendingAccessReports(context.Background(), day); err == nil {
+				t.Fatal("failure expected")
+			}
+			stats.Record(logwatch.Event{Time: day.AddDate(0, 0, 5), Email: "new"})
+			if err := a.sendPendingAccessReports(context.Background(), day); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 40; i++ {
+				if strings.Count(sent.String(), fmt.Sprintf("client%04d", i)) != 1 {
+					t.Fatalf("missing or repeated client %d", i)
+				}
+			}
+			if len(stats.DaysThrough(day)) != 0 {
+				t.Fatal("already delivered")
+			}
+		})
+	}
+}
+
+func TestFailedReportBacklogIsBounded(t *testing.T) {
+	stats := newActivityStats("bt", "blocked")
+	a := &App{activity: stats, notifier: &captureTextNotifier{onSend: func() error { return errors.New("outage") }}}
+	day := startOfDay(time.Now())
+	for d := 0; d < 12; d++ {
+		date := day.AddDate(0, 0, d)
+		stats.Record(logwatch.Event{Time: date, Email: "client"})
+		if err := a.sendDailyAccessReport(context.Background(), date); err == nil {
+			t.Fatal("expected failure")
+		}
+	}
+	if len(stats.days) != 7 || len(stats.remaining) != 7 || len(stats.DaysThrough(day.AddDate(0, 0, 4))) != 0 {
+		t.Fatalf("unexpected backlog: %d, %d", len(stats.days), len(stats.remaining))
+	}
 }

@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -140,17 +138,16 @@ func (w *Webhook) Notify(ctx context.Context, event Event) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return fmt.Errorf("webhook request could not be created")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("webhook request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return fmt.Errorf("webhook returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return fmt.Errorf("webhook returned status %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -190,7 +187,7 @@ func (t *Telegram) Notify(ctx context.Context, event Event) error {
 }
 
 func (t *Telegram) NotifyText(ctx context.Context, text string) error {
-	for _, chunk := range splitTelegramText(text, 3900) {
+	for _, chunk := range TelegramChunks(text) {
 		if err := t.sendText(ctx, chunk); err != nil {
 			return err
 		}
@@ -218,31 +215,22 @@ func (t *Telegram) sendText(ctx context.Context, text string) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/bot"+t.Token+"/sendMessage", bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("telegram request could not be created: %s", t.redactToken(err.Error()))
+		return fmt.Errorf("telegram request could not be created")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		// net/http includes the full request URL in transport errors.
-		if requestErr, ok := err.(*url.Error); ok {
-			err = requestErr.Err
-		}
-		return fmt.Errorf("telegram request failed: %s", t.redactToken(err.Error()))
+		return fmt.Errorf("telegram request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return fmt.Errorf("telegram api returned status %d: %s", resp.StatusCode, t.redactToken(strings.TrimSpace(string(data))))
+		return fmt.Errorf("telegram api returned status %d", resp.StatusCode)
 	}
 	return nil
 }
 
-func (t *Telegram) redactToken(message string) string {
-	if t.Token == "" {
-		return message
-	}
-	return strings.NewReplacer(t.Token, "[redacted]", url.QueryEscape(t.Token), "[redacted]").Replace(message)
-}
+// TelegramChunks returns independently deliverable messages for resumable reports.
+func TelegramChunks(text string) []string { return splitTelegramText(text, 3900) }
 
 func splitTelegramText(text string, limit int) []string {
 	text = strings.TrimSpace(text)
@@ -336,12 +324,16 @@ func formatTelegramText(event Event) string {
 
 func actionLabel(action string) string {
 	switch action {
+	case "test_event":
+		return "通知测试"
 	case "ip_blocked":
 		return "IP封禁"
 	case "score_threshold":
 		return "风险通知"
 	case "client_disabled":
-		return "用户禁用"
+		return "面板禁用"
+	case "client_disable_failed":
+		return "面板禁用未确认"
 	default:
 		if action == "" {
 			return "通知"
@@ -356,12 +348,16 @@ func conclusionText(event Event) string {
 		kind = "风险"
 	}
 	switch event.Action {
+	case "test_event":
+		return "通知测试，未计分或执行处罚"
 	case "score_threshold":
 		return kind + " 风险已达到通知阈值"
 	case "ip_blocked":
 		return "来源 IP 已因 " + kind + " 风险被封禁"
 	case "client_disabled":
-		return "用户已因 " + kind + " 风险被禁用"
+		return "面板已接受禁用请求或账号已停用，节点及已有连接仍需核验"
+	case "client_disable_failed":
+		return "面板禁用未确认，请核查账号状态"
 	default:
 		return "收到 " + kind + " 风险事件"
 	}

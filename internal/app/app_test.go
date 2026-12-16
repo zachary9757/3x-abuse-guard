@@ -67,3 +67,20 @@ func TestLegacyBlockedThresholdsApplyToAssignedProfile(t *testing.T) {
 		t.Fatalf("blocked_watch profile = %+v", profile)
 	}
 }
+
+func TestStrictRespectsDisabledActionsAndObserve(t *testing.T) {
+	cfg := config.Default()
+	cfg.Policy.Mode = "strict"
+	strict := cfg.Policy.Profiles["strict"]
+	strict.DisableClientScore = 0
+	cfg.Policy.Profiles["strict"] = strict
+	if policy := buildPolicyConfig(cfg); policy.Profiles["strict"].DisableClientScore != 0 || needsPanel(policy) {
+		t.Fatal("strict mode re-enabled a zero threshold")
+	}
+	n := 1
+	cfg.Policy.TorrentDisableClientAfter = &n
+	cfg.Policy.Assignments.Traffic["torrent"] = "observe"
+	if policy := buildPolicyConfig(cfg); policy.Assignments.Traffic["torrent"] != "observe" || needsPanel(policy) {
+		t.Fatal("legacy settings overrode observation")
+	}
+}

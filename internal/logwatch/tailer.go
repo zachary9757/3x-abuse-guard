@@ -17,6 +17,8 @@ type Tailer struct {
 	MaxConsecutiveErrors int
 }
 
+const maxLineBytes = 1 << 20
+
 func (t Tailer) Follow(ctx context.Context, lines chan<- string) error {
 	if t.Path == "" {
 		return errors.New("tail path is required")
@@ -30,11 +32,15 @@ func (t Tailer) Follow(ctx context.Context, lines chan<- string) error {
 	if err != nil {
 		return fmt.Errorf("stat tail path: %w", err)
 	}
+	if !initial.Mode().IsRegular() {
+		return fmt.Errorf("tail path must be a regular file")
+	}
 	var offset int64
 	previous := initial
 	if t.StartAtEnd {
 		offset = initial.Size()
 	}
+	skipInitialPartial := t.StartAtEnd && offset > 0
 	maxErrors := t.MaxConsecutiveErrors
 	if maxErrors <= 0 {
 		maxErrors = 5
@@ -48,10 +54,11 @@ func (t Tailer) Follow(ctx context.Context, lines chan<- string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		next, current, err := t.readFrom(ctx, offset, previous, lines)
+		next, current, skip, err := t.readFrom(ctx, offset, previous, skipInitialPartial, lines)
 		if err == nil {
 			offset = next
 			previous = current
+			skipInitialPartial = skip
 			consecutiveErrors = 0
 		} else {
 			consecutiveErrors++
@@ -68,52 +75,69 @@ func (t Tailer) Follow(ctx context.Context, lines chan<- string) error {
 	}
 }
 
-func (t Tailer) readFrom(ctx context.Context, offset int64, previous os.FileInfo, lines chan<- string) (int64, os.FileInfo, error) {
+func (t Tailer) readFrom(ctx context.Context, offset int64, previous os.FileInfo, skipInitialPartial bool, lines chan<- string) (int64, os.FileInfo, bool, error) {
 	file, err := os.Open(t.Path)
 	if err != nil {
-		return offset, previous, err
+		return offset, previous, skipInitialPartial, err
 	}
 	defer file.Close()
 
 	st, err := file.Stat()
 	if err != nil {
-		return offset, previous, err
+		return offset, previous, skipInitialPartial, err
 	}
 	if previous != nil && !os.SameFile(previous, st) {
 		offset = 0
+		skipInitialPartial = false
 	}
 	if st.Size() < offset {
 		offset = 0
+		skipInitialPartial = false
 	} else if offset > 0 {
 		ok, err := isLineBoundary(file, offset)
 		if err != nil {
-			return offset, st, err
+			return offset, st, skipInitialPartial, err
 		}
 		if !ok {
-			offset = 0
+			if !skipInitialPartial {
+				offset = 0
+			}
+		} else {
+			skipInitialPartial = false
 		}
 	}
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return offset, st, err
+		return offset, st, skipInitialPartial, err
 	}
 
 	reader := bufio.NewReader(file)
 	position := offset
+	var line []byte
+	var lineLength int64
 	for {
-		line, err := reader.ReadString('\n')
+		chunk, err := reader.ReadSlice('\n')
+		lineLength += int64(len(chunk))
+		if !skipInitialPartial && lineLength <= maxLineBytes {
+			line = append(line, chunk...)
+		}
 		if err == nil {
-			select {
-			case lines <- line:
-				position += int64(len(line))
-			case <-ctx.Done():
-				return position, st, ctx.Err()
+			if !skipInitialPartial && lineLength <= maxLineBytes {
+				select {
+				case lines <- string(line):
+				case <-ctx.Done():
+					return position, st, skipInitialPartial, ctx.Err()
+				}
 			}
+			position += lineLength
+			skipInitialPartial = false
+			line = line[:0]
+			lineLength = 0
 		}
 		if errors.Is(err, io.EOF) {
-			return position, st, nil
+			return position, st, skipInitialPartial, nil
 		}
-		if err != nil {
-			return position, st, err
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return position, st, skipInitialPartial, err
 		}
 	}
 }

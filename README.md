@@ -13,29 +13,37 @@ Xray access log
 
 ## 适用版本与边界
 
-当前代码已按 [3x-ui `v3.11.0`](https://github.com/MHSanaei/3x-ui/releases/tag/v3.11.0) 及其内置 Xray-core `v26.10.21` 的源码和接口核对，并通过本项目单元测试；实际部署仍需执行下方健康检查：
+当前代码已按 [3x-ui `v3.12.0`](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0) 及其内置 Xray-core `v26.11.9` 的源码和接口核对，并通过本项目单元测试；实际部署仍需执行下方健康检查：
 
-- 支持 Bearer Token 和面板账号密码登录。
-- 3x-ui 3.7.0 起的 Token 必须使用 `admin` scope；`monitor` 和 `node-sync` 权限不足。
-- 禁用客户端优先使用 `/panel/api/clients/bulkDisable`，旧版接口不可用时自动回退。
+- 支持 Bearer Token 和面板账号密码登录。登录成功后在同一 Cookie 会话刷新 CSRF，旧版预取端点返回 404 时兼容无令牌登录。
+- 3x-ui 3.7.0 起的 Token 必须使用 `admin` scope。`monitor`、`node-sync` 和 `node-admin` 权限不足。
+- 禁用客户端优先使用 `/panel/api/clients/bulkDisable`，只有 HTTP 404 时回退旧接口。
 - 支持 Xray access log 中的 `>>`、`->` 和 `==>` 路由分隔符。
 - Embedded AmneziaWG 经本机 SOCKS5 relay 进入 Xray：带 email 的事件仍可计分和禁用客户端，但不会封禁回环来源 IP。Kernel AmneziaWG 绕过 Xray 日志和路由，不受本项目保护；`doctor` 会明确报错。
-- 3x-ui 3.11.0 的 Native TUIC 使用带客户端 email 的认证回环 SOCKS5 relay；`doctor` 检查 relay 的协议、监听地址、认证和账户身份，旧版无认证 relay 仍报错。
+- 3x-ui 3.12.0 的 Native TUIC 使用带客户端 email 的认证回环 SOCKS5 relay；`doctor` 检查 relay 的协议、监听地址、认证和账户身份，旧版无认证 relay 仍报错。
 - `doctor` 会检查 Xray 运行状态和面板报告的配置错误，将带客户端认证的回环 relay 纳入 sniffing 检查，并识别 AmneziaWG 每客户端 IPv6 出口对后续防滥用规则的遮挡。
-- 3x-ui 3.11.0 会拒绝与内部 API 路由共存的 `routing.script`，并从生成配置中移除遗留的不兼容脚本；`doctor` 保留非空脚本的失败关闭检查，兼容旧版及非标准部署。
+- 3x-ui 3.12.0 会拒绝与内部 API 路由共存的 `routing.script`，并从生成配置中移除遗留的不兼容脚本；`doctor` 保留非空脚本的失败关闭检查，兼容旧版及非标准部署。
 
-本项目不会直接修改 `/etc/x-ui/x-ui.db`，也不会自动改写全局 Xray 配置。升级 3x-ui 或 Xray 后，应重新执行 `doctor` 并检查路由。更多兼容性说明见 [docs/3x-ui-xray.md](docs/3x-ui-xray.md)。
+本项目不会直接修改 `/etc/x-ui/x-ui.db`，也不会自动改写全局 Xray 配置。升级 3x-ui 或 Xray 后，应重新执行 `doctor` 并检查路由。详见 [Xray 设置](docs/3x-ui-xray.md)和[四批验证记录](docs/verification-v3.12.0.md)。
+
+### 升级前先检查封禁范围
+
+**新旧配置均须显式声明 `firewall.trusted_inbounds` 才允许新增主机级 IP 封禁。** 默认为空，账号检测、通知和面板禁用按各自阈值继续。确认公网来源直连且能接受同源地址访问全机服务均受影响后，再填入真实的入站 tag，例如 `trusted_inbounds: ["inbound-443"]`。共享 NAT、反代和 CDN 不要加入，已知共享出口和管理地址加入 `bypass_ips`。无法确认时先用 `observe`。
+
+启动时及每分钟从面板核对生成配置和 Xray 状态。仅接受 TCP/raw 的 VLESS、VMess、Trojan 或显式仅 TCP 的 Shadowsocks。未知入站、UDP 来源、KCP、PROXY 协议、回环、私网、掩码和隧道地址均不新增封禁。读取失败或运行状态异常时暂停新增封禁。目标网络字段不代表来源。容器目录不同时将 `xray.panel_access_log` 设为容器内路径，`xray.access_log` 指向宿主机同一份文件。
+
+`doctor` 检查文件末尾 64 KiB 内的完整日志，只采信最近 24 小时的记录，容许时钟快 1 分钟。按本机入站显示最新时间和缺失 email 数，另列超出时间范围和无法解析的条数。缺样本显示 unknown，先产生正常测试流量再复查。检查会拒绝日志掩码、仅元数据嗅探、受限 BT 规则和明显的前置全覆盖路由。复杂规则仍需实测。WireGuard 多设备共享父账号，MASQUE 的内层来源、MTProto 的匿名中继和 WireGuard 隧道地址均不能作为公网封禁依据。AmneziaWG 的 IPv6 私网 finalRules 不会替代前置的风险路由。
 
 ## 功能概览
 
 - 将 `TORRENT` 出站视为 BT/种子滥用。
 - 将 `blocked` 出站视为高风险访问，但不等同于 BT。
-- 默认第一次 BT 命中封禁来源 IP 24 小时。
+- 在已核实的直连入站，首次 BT 命中可封禁来源 IP 24 小时。
 - 默认同一 email 在 60 分钟内第二次 BT 命中后禁用该客户端。
 - 支持 `iptables`、`nftables` 和只记录不封禁的 `noop` 后端。
 - 支持 `torrent`、`blocked`、`port_scan`、`connection_rate` 检测器。
 - 支持按 email、inbound、流量类型分配策略。
-- 使用 bbolt 保存事件和封禁状态，服务重启后恢复未过期封禁。
+- 使用 bbolt 保存事件和封禁状态，服务重启后根据当前策略和入站可信度恢复符合条件的未过期封禁。
 - 支持 Webhook、Telegram 风险通知和每日访问统计。
 - 提供 `doctor`、`status`、`unblock`、`test-event` 等运维命令。
 
@@ -43,7 +51,7 @@ Xray access log
 
 ### 使用 API Token
 
-3x-ui 3.11.0 请创建 `admin` scope Token。Token 明文只在创建时显示一次；再次运行 `x-ui setting -getApiToken` 会轮换 `cli-fallback` Token，并立即使旧值失效。
+3x-ui 3.12.0 请创建 `admin` scope Token。Token 明文只在创建时显示一次；再次运行 `x-ui setting -getApiToken` 会轮换 `cli-fallback` Token，并立即使旧值失效。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scripts/install.sh | sudo bash -s -- \
@@ -91,6 +99,8 @@ curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scr
 | `/etc/systemd/system/3x-abuse-guard.service` | systemd 服务 |
 
 重复运行安装脚本时会保留已有的 `config.yaml` 和 `env`，并在替换二进制后显式重启已运行服务。只有确认要用新的命令行参数替换现有策略和凭据时，才使用 `--replace-config`；替换或启动失败时脚本会恢复安装前文件。
+
+安装器固定使用 `/etc/3x-abuse-guard`，会提前拒绝非默认 `CONFIG_DIR`。源码构建缺少合适的 Go 时，在临时目录下载并按官方 SHA-256 校验，保留系统 Go。启动后间隔 3 秒核对服务状态、PID 和重启计数，失败时连同辅助命令一起回滚。状态库、已生效规则和面板账号需单独核对。升级前先备份，见[升级与恢复](docs/systemd.md#upgrade-and-rollback)。
 
 Release 二进制必须通过发布页的 `checksums.txt` 校验；缺少校验文件时脚本会回退到源码构建。使用自定义 `--asset-url` 时必须同时提供 `--asset-sha256`。
 
@@ -235,7 +245,7 @@ curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scr
 
 注意：
 
-- 保持 `routing.script` 为空。本项目验证静态 `routing.rules`；3.11.0 会拒绝或移除与内部 API 规则冲突的脚本，`doctor` 对仍出现的非空脚本失败关闭。
+- 保持 `routing.script` 为空。本项目验证静态 `routing.rules`；3.12.0 会拒绝或移除与内部 API 规则冲突的脚本，`doctor` 对仍出现的非空脚本失败关闭。
 - 保留 3x-ui `direct.settings.finalRules` 中的 `geoip:private` 阻断；它是额外保护，不能替代显式的 `blocked` 路由。
 - UDP 规则会阻断 NTP `123`、SNMP `161`、CLDAP `389`、mDNS `5353` 等服务。如果用户确实需要这些协议，应删除对应端口。
 - 不要直接屏蔽 UDP/TCP `53`，否则可能影响普通 DNS。
@@ -280,17 +290,17 @@ BT                         -> TORRENT
 其他流量                    -> direct（或现有默认出站）
 ```
 
-`doctor` 会检查 access log、面板 API、Xray 运行状态和版本、Native TUIC 客户端归属、`TORRENT`/`blocked`、BT 路由顺序、AmneziaWG IPv6 出口遮挡，以及用户入站（含带认证客户端的回环 SOCKS/mixed relay）的 sniffing。状态接口不可用或缺少 Xray 状态时也会报错，不会假定运行正常。
+`doctor` 会检查 access log、面板 API、Xray 运行状态和版本、Native TUIC 中继结构和逐入站日志身份、`TORRENT`/`blocked`、BT 路由顺序、AmneziaWG IPv6 出口遮挡，以及用户入站（含带认证客户端的回环 SOCKS/mixed relay）的 sniffing。状态接口不可用或缺少 Xray 状态时也会报错，不会假定运行正常。
 
-3x-ui 3.11.0 会拒绝导致 Xray 无法启动的配置。`getConfigJson` 返回生成配置，不是运行配置快照；若 `doctor` 的 `xray runtime` 报告 `config refused`，请先解决面板报告的错误并重新应用配置。检查通过仅说明配置检查通过且面板未报告运行错误，不证明每条规则已经被真实流量命中；`CN_BLOCKED`、UDP 规则及具体客户端的路由结果仍需通过 access/error log 实测。
+3x-ui 3.12.0 会拒绝导致 Xray 无法启动的配置。`getConfigJson` 返回生成配置，不是运行配置快照；若 `doctor` 的 `xray runtime` 报告 `config refused`，请先解决面板报告的错误并重新应用配置。检查通过仅说明配置检查通过且面板未报告运行错误，不证明每条规则已经被真实流量命中；`CN_BLOCKED`、UDP 规则及具体客户端的路由结果仍需通过 access/error log 实测。
 
-### 3x-ui 3.11.0 升级边界
+### 3x-ui 3.12.0 升级边界
 
 - 自动化客户端变更必须使用 `/panel/api/clients/*`；`/panel/api/inbounds/update` 不再修改客户端成员、启用状态、到期时间、流量额度或续订。本项目已经使用客户端专用接口。
-- master 和所有节点应保持 3x-ui 3.11.0；该版修复节点客户端禁用状态同步，并复用 Xray gRPC 连接以改善批量操作性能。禁用后仍需验证实际节点的状态收敛。
+- master 和所有节点应保持 3x-ui 3.12.0；禁用后仍需验证实际节点的状态收敛。
 - Native TUIC 客户端增删支持热应用；不能由此假定所有协议的每次 `bulkDisable` 都不会重启 Xray，仍需验证面板重启设置与既有连接行为。
 - 核心进程 stdout/stderr 的完整崩溃报告不替代本项目依赖的 Xray access log。
-- 使用 XDNS 或 port hopping 的客户端应升级到基于 Xray-core v26.10.21 或更高版本的构建。
+- 使用 XDNS 或 port hopping 的客户端应升级到基于 Xray-core v26.11.9 或更高版本的构建。
 - 私有 CA 签发的出站 TLS 必须在 3x-ui 中启用 **Use system CA**。
 - systemd 安装现在会沙箱化 x-ui。使用自定义 `XUI_LOG_FOLDER` 时，应确认生成的 `ReadWritePaths` 包含日志目录，且 `3x-abuse-guard` 能读取宿主机上的 access log。
 - 不要启用 `routing.script`；本项目不解释 Lua 路由，启用后 `doctor` 会将静态路由检查标记为失败。
@@ -298,13 +308,13 @@ BT                         -> TORRENT
 
 ### Native TUIC 的客户端归属
 
-3x-ui 3.11.0 的本机 Native TUIC 将解密后的流量转发到监听 `127.0.0.1` 的认证 Xray SOCKS5 relay，账户用户名为客户端 email。匹配事件可按 email 计分和禁用客户端；来源仍为回环地址，必须保留在 `firewall.bypass_ips`，不能通过封禁 `127.0.0.1` 处理。升级后应使用脱敏 access log 样本验证 email 归属。
+3x-ui 3.12.0 的本机 Native TUIC 将解密后的流量转发到监听 `127.0.0.1` 的认证 Xray SOCKS5 relay，账户用户名为客户端 email。中继认证不能保证 access log 带 email。v26.11.9 实测 TUIC 与嵌入式 AmneziaWG 均出现无 email 的回环记录，只能确认路由命中，无法按账号处置。来源仍为回环地址，必须保留在 `firewall.bypass_ips`，不能通过封禁 `127.0.0.1` 处理。升级后应使用脱敏 access log 样本验证 email 归属。
 
 `doctor` 的 `native TUIC attribution` 要求对应 SOCKS relay 监听回环地址、使用 `password` 且所有账户具有非空用户名。旧版 `noauth`、缺少账户或找不到 relay 时仍失败关闭。
 
 ### Kernel AmneziaWG 的保护边界
 
-3.11.0 的 `settings.server.kernelMode=true` 使用 NAT-only 内核路径，不经过 Xray，无法使用本项目的 access log 检测、计分和防滥用路由。`doctor` 的 `kernel AmneziaWG protection` 会对启用的本机 kernel 入站报错，无法解析 AmneziaWG 设置时也报错；禁用 kernel mode、改用 embedded 路径后重新检查。远端入站需要在实际承载节点执行 `doctor`，master 的结果不能证明节点受保护。
+3.12.0 的 `settings.server.kernelMode=true` 使用 NAT-only 内核路径，不经过 Xray，无法使用本项目的 access log 检测、计分和防滥用路由。`doctor` 的 `kernel AmneziaWG protection` 会对启用的本机 kernel 入站报错，无法解析 AmneziaWG 设置时也报错；禁用 kernel mode、改用 embedded 路径后重新检查。远端入站需要在实际承载节点执行 `doctor`，master 的结果不能证明节点受保护。
 
 ### Native AmneziaWG 的每客户端 IPv6 出口
 
@@ -314,7 +324,7 @@ BT                         -> TORRENT
 
 ### 禁用客户端与 Xray 重启
 
-3x-ui 3.11.0 的 **Restart Xray After Client Disable** 设置也作用于本项目调用的批量禁用接口。开启时，禁用客户端可能触发整个 Xray 重启，影响同一核心上的其他连接；关闭时，移除客户端凭据通常只阻止新连接，既有连接可能继续，来源 IP 封禁的效果还取决于是否能取得真实来源地址。Shadowsocks 热更新降低了部分客户端修改的中断，但不改变这些安全边界。
+3x-ui 3.12.0 的 **Restart Xray After Client Disable** 设置也作用于本项目调用的批量禁用接口。开启时，禁用客户端可能触发整个 Xray 重启，影响同一核心上的其他连接；关闭时，移除客户端凭据通常只阻止新连接，既有连接可能继续，来源 IP 封禁的效果还取决于是否能取得真实来源地址。Shadowsocks 热更新降低了部分客户端修改的中断，但不改变这些安全边界。
 
 是否开启应在 3x-ui 的 Xray 设置中明确选择；本项目不覆盖面板的重启设置。
 
@@ -322,11 +332,11 @@ BT                         -> TORRENT
 
 | 事件 | 默认行为 |
 | --- | --- |
-| 第一次 `TORRENT` 命中 | 封禁来源 IP 24 小时 |
+| 第一次 `TORRENT` 命中 | 仅对已确认的直连来源封禁 IP 24 小时 |
 | 同一 email 60 分钟内第二次 `TORRENT` 命中 | 禁用对应 3x-ui 客户端 |
 | `blocked` 命中 | 每次计 10 分，累计 5 次通知；不自动封 IP、不自动禁用客户端 |
 | `port_scan` | 默认 5 分钟内访问 50 个不同端口后通知 |
-| `connection_rate` | 默认 5 分钟内达到 1500 次连接后通知 |
+| `connection_rate` | 5 分钟内 1500 条记录计 60 分，冷却 5 分钟。heuristic 累计 80 分才通知 |
 | `CN_BLOCKED` | 不触发 `blocked` 检测，但仍进入每日访问统计和通用启发式检测 |
 
 `blocked`、`port_scan` 和 `connection_rate` 都是低置信信号，默认只通知。不要在没有观察实际流量前直接改成自动封禁，否则手机全局代理、共享 NAT 或正常高并发应用可能被误判。
@@ -353,6 +363,7 @@ xray:
 firewall:
   backend: "iptables"
   chain: "THREEX_ABUSE_GUARD"
+  trusted_inbounds: []
   block_minutes: 1440
   bypass_ips:
     - "127.0.0.1"
@@ -394,6 +405,13 @@ state:
 | `policy.assignments` | 按 email、inbound 或风险类型选择 profile |
 | `state.event_retention_days` | 事件保留天数；`0` 表示不自动清理 |
 
+配置仅接受一份 YAML 文档。未知字段会报错，内置策略组逐字段继承默认值，自定义组未填写的阈值为零。升级前请检查旧配置中仅填写部分阈值的组，显式写出所有需要关闭的动作。
+
+- 按日志条数计分，同秒多条记录也分别计分。窗口以当前事件时间为终点，超过策略窗口的旧事件或超前主机时间一分钟以上的记录不参与处置。启动时跳过历史内容和末尾残行。
+- `observe` 全局模式和同名局部组只记录、告警。观察分数与正式分数分开。全局观察或 `noop` 不初始化、恢复或清理防火墙，旧规则需要先在原后端核对。单独使用 `noop` 仍允许账号禁用，不产生新的 IP 封禁记录。
+- 关闭任一首次封禁开关（`policy.torrent_ip_block_on_first_hit` 或 `detectors.torrent.block_ip_on_hit`），单次 BT 计分不封 IP，后续累计达标仍可封禁。`block_ip_score: 0` 完全关闭该组 IP 封禁。
+- 任一匹配项指定 `observe` 时优先观察。其他情况依次按 email、入站、风险类型、default 选组。低置信流量分配给仅通知的组时，普通账号或入站覆盖不能升级为处罚。要提高处置强度，需明确修改相应 `traffic` 分配或其组阈值。
+
 旧配置中的 `torrent_disable_client_after`、`blocked_disable_client_after` 和 `blocked_notify_after` 仍兼容，并会明确覆盖对应 traffic profile 的分数阈值。新配置不应再混用这两套表达方式；请直接修改 profiles。
 
 敏感信息放在 `/etc/3x-abuse-guard/env`，不要写进 `config.yaml`：
@@ -425,11 +443,20 @@ sudo systemctl restart 3x-abuse-guard
 sudo 3x-abuse-guardctl test-event --email test --ip 198.51.100.10 --tag TORRENT
 ```
 
-守护进程通过容量为 256 条的内存队列异步发送实时告警，队列满时将发送失败记录到服务日志。风险告警包含请求目标和可解析的目标协议／端口。Telegram 发送错误中的 Bot Token 会被脱敏。
+这条命令只发送 `test_event`，不打开状态库，不计分，也不调用面板或防火墙。未配置接收端时不会发出消息。
 
-Telegram 每天北京时间 00:00 发送前一天的代理请求统计，按 client email 分组，缺少 email 时按来源 IP 分组。日报汇总 `TORRENT`、`blocked`、`CN_BLOCKED`、`shared-direct`、`direct` 和其他出站的命中数，并展示各客户端的活跃时间、来源 IP、请求目标、入站、协议和事件类型。请求数按已解析的 Xray access log 计算，表示路由记录，无法确认出站是否成功建立连接，也无法单独统计 Freedom `finalRules` 拦截。日报不包含流量字节数。
+守护进程通过容量为 256 条的内存队列异步发送实时告警，队列满时将发送失败记录到服务日志。风险告警包含请求目标和可解析的目标协议／端口。Webhook 和 Telegram 失败日志省略请求 URL 与响应正文。
 
-日报目前属于 best-effort 内存统计：守护进程重启会丢失尚未发送的当日汇总。守护进程也从 access log 文件末尾开始跟踪，不补处理停机期间的历史日志。Xray 日志时间戳按主机本地时区解释，而日报固定使用北京时间；部署时应确保主机/Xray 时区符合预期。
+仅在 Telegram 的 Token 和 Chat ID 均配置后收集日报。日报包含账号、来源及访问目标，请限制接收范围。每天北京时间 00:00 发送前一天的代理请求统计，按 client email 分组，缺少 email 时按来源 IP 分组。日报汇总 `TORRENT`、`blocked`、`CN_BLOCKED`、`shared-direct`、`direct` 和其他出站的命中数，并展示各客户端的活跃时间、来源 IP、请求目标、入站、协议和事件类型。请求数按已解析的 Xray access log 计算，表示路由记录，无法确认出站是否成功建立连接，也无法单独统计 Freedom `finalRules` 拦截。日报不包含流量字节数。
+
+日常统计按最新日志日期保留当天及之前 3 天。发送失败的日报单独保留，最多 7 个日期。超限会丢弃最早的失败日期并打印告警。每日最多单列 512 个主体，每个主体的每类统计最多单列 128 个值，超出的内容合并为“其他”，总请求数保留。发送失败后 15 分钟内重试，不阻塞后续日期，已确认的分片不会重发。响应丢失时仍可能重复。日报和重试进度仅存在内存，重启会丢失。守护进程也从 access log 文件末尾开始跟踪，不补处理停机期间的历史日志。Xray 日志时间戳按主机本地时区解释，而日报固定使用北京时间；部署时应确保主机/Xray 时区符合预期。
+
+## 处置失败与状态恢复
+
+- 封 IP 前先保存意图、后端、链名、入站和到期时间。写库失败时不新增规则。新增、恢复、过期清理和手动解封共用状态库旁的 `.firewall.lock` 文件，等待锁最多 30 秒。运行期间请勿删除锁文件。启动及每分钟核对项目记录，新增失败保留 `pending`，解封失败保留过期记录并继续处理其他 IP。旧规则不会因切到观察、改名单或新增豁免就自动撤销。nft 重启保留集合，连接跟踪清理错误另行记录。
+- `status` 展示本地记录，不会读取内核规则。仍有记录时切换后端或链名会阻止真实防火墙启动，需用原配置逐条 `unblock`。旧版记录缺少归属，先核对实际规则及原后端，再通过 `3x-abuse-guardctl unblock --legacy <ip>` 明确确认。不要把本次升级前的测试或观察库直接用作正式库，历史事件没有观察标记。
+- 账号动作先落库，再由独立任务按 email 串行执行。写前读取 enable，已停用则不重复写。失败按 1、2、4、8 秒退避，最多 5 次，超过策略窗口停止。重启后面板地址、检测器、策略或日志设置变化会停止旧任务。切到观察模式或关闭禁用也会停止排队任务。成功操作在策略窗口内去重。失败达到上限后，只有时间更新且达到阈值的事件才会重新入队。终态保留最多 7 天。达到 1024 个账号时优先回收最老的可清理终态，保留待处理任务和去重窗口内的成功记录。检查 `status` 中的 pending、failed、stopped 和 expired，确认失败后按账号人工复核。
+- 仅 HTTP 404 使用旧接口。面板接受或确认停用后发送 `client_disabled`，无法确认时发 `client_disable_failed`。对离线节点分别验证同步、新连接与存量会话。一个实例只有一个 `panel.base_url`，指向主面板时生成配置和健康检查只代表该面板，不能借此确认异地节点的入口。跨节点账号统一处置，避免每台机器重复改变同一账号。
 
 ## 常用命令
 
@@ -440,7 +467,7 @@ Telegram 每天北京时间 00:00 发送前一天的代理请求统计，按 cli
 | `sudo 3x-abuse-guardctl doctor` | 检查 access log、面板 API、Xray 出站、路由和 sniffing |
 | `sudo 3x-abuse-guardctl status` | 查看当前封禁和近期事件，不修改配置 |
 | `sudo 3x-abuse-guardctl unblock <ip>` | 解除指定 IP 封禁并删除本地 ban 记录 |
-| `sudo 3x-abuse-guardctl test-event --email <email> --ip <ip> --tag <tag>` | 模拟 `TORRENT` 或 `blocked` 事件 |
+| `sudo 3x-abuse-guardctl test-event --email <email> --ip <ip> --tag <tag>` | 向已配置的接收端发送带测试标记的通知 |
 | `3x-abuse-guard print-xray-policy` | 输出项目内置的核心 Xray 配置基线 |
 
 常用排查命令：
@@ -506,9 +533,16 @@ go test ./...
 go build ./cmd/3x-abuse-guard
 ```
 
+首次打开旧库会在事务内建立按主体、策略组、观察状态、时间和事件 ID 查询的索引。迁移需要额外磁盘空间，完成前不要同时运行新旧进程。性能测试可以独立运行。
+
+```bash
+go test ./internal/state -run '^$' -bench BenchmarkSumScoresHistory -benchtime=100x
+go test ./internal/detector -run '^$' -bench BenchmarkDefaultSingleAccountSamePort -benchtime=10x
+```
+
 GitHub Actions 会在干净环境执行 `go test ./...`。依赖变化后应运行 `go mod tidy`，并同时提交 `go.mod` 和 `go.sum`。
 
-CI 同时执行 `go vet ./...`、安装脚本语法与重复执行测试，以及 `git diff --check`。
+CI 同时执行竞态检测、`go vet ./...`、安装脚本与回滚测试、专用 Linux 网络命名空间中的防火墙集成测试，以及 `git diff --check`。
 
 ## 许可证
 

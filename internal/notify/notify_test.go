@@ -157,8 +157,8 @@ func TestTelegramErrorsRedactToken(t *testing.T) {
 		want         string
 	}{
 		{name: "invalid URL", base: "https://[", want: "could not be created"},
-		{name: "network error", transportErr: errors.New("dial failed for " + url.QueryEscape(token)), want: "dial failed"},
-		{name: "API error", response: &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("bad chat for " + token))}, want: "bad chat for"},
+		{name: "network error", transportErr: errors.New("dial failed for " + url.QueryEscape(token)), want: "request failed"},
+		{name: "API error", response: &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("bad chat for " + token))}, want: "status 400"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			notifier := &Telegram{
@@ -251,6 +251,26 @@ func TestSplitTelegramTextKeepsUTF8Intact(t *testing.T) {
 	for _, chunk := range chunks {
 		if len(chunk) > 3900 || !utf8.ValidString(chunk) {
 			t.Fatal("invalid Telegram chunk")
+		}
+	}
+}
+
+func TestWebhookErrorsNeverIncludeEndpointOrBody(t *testing.T) {
+	const secret = "test-only-secret"
+	for _, tc := range []struct {
+		endpoint       string
+		transportError bool
+	}{
+		{"http://[" + secret, false}, {"https://example.invalid/" + secret + "?key=" + secret, true}, {"https://example.invalid/abc", false},
+	} {
+		w := Webhook{URL: tc.endpoint, Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if tc.transportError {
+				return nil, errors.New("failed " + secret)
+			}
+			return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(secret))}, nil
+		})}}
+		if err := w.Notify(context.Background(), Event{}); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("unsafe error: %v", err)
 		}
 	}
 }

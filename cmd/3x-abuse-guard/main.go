@@ -126,25 +126,44 @@ func runStatus(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("active bans:")
+	fmt.Println("recorded bans (kernel state not queried):")
 	if len(bans) == 0 {
 		fmt.Println("  none")
 	}
 	for _, ban := range bans {
-		fmt.Printf("  %s email=%s reason=%s expires=%s\n", ban.IP, ban.Email, ban.Reason, ban.ExpiresAt.Format(time.RFC3339))
+		status := "applied"
+		if ban.Pending {
+			status = "pending"
+		}
+		if ban.Backend == "" {
+			status = "legacy-unknown"
+		}
+		if !ban.ExpiresAt.IsZero() && !ban.ExpiresAt.After(time.Now()) {
+			status = "expired-awaiting-removal"
+		}
+		fmt.Printf("  %s status=%s owner=%s/%s email=%s reason=%s expires=%s\n", ban.IP, status, ban.Backend, ban.Chain, ban.Email, ban.Reason, ban.ExpiresAt.Format(time.RFC3339))
+	}
+	disables, err := guard.DisableStatus()
+	if err != nil {
+		return err
+	}
+	fmt.Println("panel disables (node/session state unverified):")
+	for _, r := range disables {
+		fmt.Printf("  %s status=%s attempts=%d failure=%s\n", r.Event.Email, r.Status, r.Attempts, r.Failure)
 	}
 	fmt.Println("recent events:")
 	if len(events) == 0 {
 		fmt.Println("  none")
 	}
 	for _, ev := range events {
-		fmt.Printf("  %s kind=%s score=%d profile=%s email=%s ip=%s target=%s reason=%s\n", ev.CreatedAt.Format(time.RFC3339), ev.Kind, ev.Score, ev.Profile, ev.Email, ev.SourceIP, ev.Target, ev.Reason)
+		fmt.Printf("  %s kind=%s score=%d profile=%s observed=%t email=%s ip=%s target=%s reason=%s\n", ev.CreatedAt.Format(time.RFC3339), ev.Kind, ev.Score, ev.Profile, ev.Observed, ev.Email, ev.SourceIP, ev.Target, ev.Reason)
 	}
 	return nil
 }
 
 func runUnblock(args []string) error {
 	fs := flag.NewFlagSet("unblock", flag.ExitOnError)
+	legacy := fs.Bool("legacy", false, "confirm original backend and chain for a pre-upgrade ban")
 	cfgPath := fs.String("config", config.DefaultConfigPath, "config file path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -162,7 +181,7 @@ func runUnblock(args []string) error {
 		return err
 	}
 	defer guard.Close()
-	return guard.Unblock(context.Background(), fs.Arg(0))
+	return guard.Unblock(context.Background(), fs.Arg(0), *legacy)
 }
 
 func runTestEvent(args []string) error {
@@ -181,12 +200,7 @@ func runTestEvent(args []string) error {
 	if err != nil {
 		return err
 	}
-	guard, err := app.New(cfg, log.New(os.Stdout, "", log.LstdFlags))
-	if err != nil {
-		return err
-	}
-	defer guard.Close()
-	return guard.HandleTestEvent(context.Background(), *email, *ip, *tag)
+	return app.TestEvent(context.Background(), cfg, *email, *ip, *tag)
 }
 
 func runInstall(args []string) error {
@@ -215,6 +229,6 @@ Commands:
   print-xray-policy   Print Xray snippets required in 3x-ui
   status              Show active bans and recent events
   unblock <ip>        Remove an IP from firewall and local state
-  test-event          Inject a local policy event
+  test-event          Send a labelled notification without enforcement
 `)
 }

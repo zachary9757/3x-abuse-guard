@@ -32,7 +32,7 @@ For systemd, put it in:
 
 Check that the configured token:
 
-- has the `admin` scope, not `monitor` or `node-sync`;
+- has the required `admin` scope (the `monitor`, `node-admin` and `node-sync` scopes are insufficient);
 - is enabled and has not expired;
 - is still current if `x-ui setting -getApiToken` was run again, because that
   command rotates the `cli-fallback` token and invalidates its previous value.
@@ -47,9 +47,27 @@ sudo 3x-abuse-guardctl doctor
 `panel.auth_mode: auto` only falls back to login when the Token variable is
 empty. It does not retry login when a configured Token is invalid or forbidden.
 
+In 3x-ui 3.12.0, login replaces the session. Guard fetches a fresh CSRF
+token using the authenticated cookie. Keep the panel path and cookies intact
+through proxies. A read-only doctor check cannot establish write permissions.
+Use an isolated test account to verify a disable. `test-event` only delivers
+a labelled test message to configured receivers.
+
+## `doctor` reports incomplete log evidence
+
+Check the last 64 KiB of the host log. Only complete lines from the last
+24 hours qualify, allowing up to one minute of forward clock skew. Check
+the time zone shared by Guard and Xray. Generate ordinary traffic on each
+enabled local inbound. Confirm an actual email in the matching record.
+Missing samples are unknown. For masked sources, the account can still be
+scored when an email is present. IP blocking requires an unmasked source,
+explicit direct inbound approval, and a healthy panel runtime check. Set
+`sniffing.metadataOnly` to false. Put the dedicated BT rule and risk rules
+above full-range port or TCP/UDP fallback routes.
+
 ## `doctor` reports `xray runtime` failure
 
-Check the Xray state and error shown by 3x-ui. In 3.11.0, `config refused` can
+Check the Xray state and error shown by 3x-ui. In 3.12.0, `config refused` can
 mean the new configuration has conflicting ports while the old core remains
 running. Resolve the reported conflict and reapply the configuration before
 rerunning `doctor`. A healthy generated config does not prove it was applied.
@@ -59,7 +77,7 @@ runtime check fails rather than assuming success.
 ## `doctor` reports `native TUIC attribution` failure
 
 The generated relay is missing or lacks a loopback SOCKS listener, password
-authentication, or nonempty user identities on every account. 3x-ui 3.11.0
+authentication, or nonempty user identities on every account. 3x-ui 3.12.0
 generates authenticated relays using client email; older versions use `noauth`.
 Upgrade and reapply the panel configuration, then verify a redacted access-log
 sample contains the expected email. Keep `127.0.0.1` and `::1` bypassed.
@@ -74,7 +92,7 @@ master check does not cover remote inbounds: run the check on their actual node.
 
 ## `doctor` reports `routing.script is active`
 
-3x-ui 3.11.0 refuses routing scripts beside its mandatory API rule and drops
+3x-ui 3.12.0 refuses routing scripts beside its mandatory API rule and drops
 incompatible legacy scripts from generated config. Older/custom deployments
 may still expose scripts that bypass static rules. The guard cannot prove that
 arbitrary Lua preserves abuse protections, so the check remains fail-closed.
@@ -125,9 +143,10 @@ Check:
 - The `TORRENT` outbound exists and uses `blackhole`.
 
 For embedded AmneziaWG and Native TUIC, Xray logs the internal loopback relay as the source IP.
-Keep `127.0.0.1`/`::1` in `firewall.bypass_ips`; email-based scoring and client
-disablement still work, but public-source IP blocking is unavailable for that
-relay path.
+Loopback is always exempt. Relay authentication alone cannot establish identity.
+Check each inbound for samples with email. Without it these records cannot
+trigger account actions. Only explicitly trusted direct TCP tags can trigger
+host-wide IP blocks.
 
 If systemd repeatedly reports `stat tail path` or `failed 5 consecutive times`, the configured access log is missing, unreadable, or no longer mounted. The daemon now exits instead of remaining falsely healthy. Fix the path or permissions, run `3x-abuse-guardctl doctor`, then restart the service.
 
@@ -140,13 +159,14 @@ Check:
 - 3x-ui API token is valid and has `admin` scope, or login auth username/password is valid.
 - Client exists in 3x-ui with the same email.
 
-For a multi-node deployment, keep the master and every node on 3x-ui 3.11.0.
+For a multi-node deployment, keep the master and every node on 3x-ui 3.12.0.
 After testing with a non-production client, verify its enabled state on the
 master and affected node, plus its effective flow and any WireGuard/AmneziaWG
 peer fields when the same client belongs to several inbounds. The guard reports
 `bulkDisable` success only after the target is absent from `skipped` and the
-panel reports `changed == 1`; that confirms one central change was reported,
-but it does not replace checking node convergence.
+panel reports `changed == 1`. The count can also include an already disabled
+account. Check the node and existing sessions separately. A readback showing
+`enable=false` avoids a duplicate write after a timeout.
 
 ## Port scan or connection-rate detector is too sensitive
 
@@ -177,11 +197,34 @@ policy:
 sudo 3x-abuse-guardctl unblock 198.51.100.10
 ```
 
-## Use noop firewall for dry runs
+Use `status` to distinguish a pending block from an expired record awaiting
+removal. The daemon and CLI share a lock next to the database. Do not delete
+its `.firewall.lock` file. Fix command access, locks or permissions and let the next minute's
+reconciliation retry. Retain the matching backend and chain until the
+record is removed. See [upgrade and rollback](systemd.md#upgrade-and-rollback).
+
+## Isolated dry runs
 
 ```yaml
+policy:
+  mode: observe
 firewall:
   backend: "noop"
+state:
+  path: "/var/lib/3x-abuse-guard/isolated.db"
 ```
 
-This records events and policy decisions without touching iptables/nftables.
+Disable real notification destinations or use a test receiver. The observed
+score is separate from enforcement. `noop` alone still permits real panel
+disables. Existing kernel rules remain in place until explicitly removed
+with the original backend.
+
+## Delivery failures
+
+Webhook and Telegram errors omit URLs and response bodies. Check receiver
+logs using the time and status code. Telegram reports are collected only
+with both credentials configured. A failed day retries in 15 minutes,
+independently of later days. Up to seven failed dates survive normal
+statistics cleanup. Exceeding this cap logs and drops the oldest date. Confirmed parts are skipped on retry. A lost
+response can still cause a duplicate. Statistics and retry progress are
+held in memory and are lost on restart.

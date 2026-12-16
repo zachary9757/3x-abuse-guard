@@ -25,6 +25,7 @@ type Client struct {
 	twoFactor  string
 	httpClient *http.Client
 
+	authMu    sync.Mutex
 	mu        sync.Mutex
 	csrfToken string
 	loggedIn  bool
@@ -89,11 +90,10 @@ type loginRequest struct {
 
 type statusError struct {
 	status int
-	body   string
 }
 
 func (e statusError) Error() string {
-	return fmt.Sprintf("panel api returned status %d: %s", e.status, e.body)
+	return fmt.Sprintf("panel api returned status %d", e.status)
 }
 
 func New(baseURL string, token string, timeout time.Duration, opts ...Option) (*Client, error) {
@@ -189,12 +189,32 @@ func (c *Client) GetInbounds(ctx context.Context) ([]Inbound, error) {
 	return out, nil
 }
 
+func clientEndpoint(action, email string) string {
+	base := "/panel/api/clients/" + action
+	if email == "." || email == ".." {
+		return base + "?email=" + url.QueryEscape(email)
+	}
+	return base + "/" + url.PathEscape(email)
+}
+
 func (c *Client) GetClient(ctx context.Context, email string) (ClientDetail, error) {
 	var out ClientDetail
-	if err := c.do(ctx, http.MethodGet, "/panel/api/clients/get/"+url.PathEscape(email), nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, clientEndpoint("get", email), nil, &out); err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+func (c *Client) ClientDisabled(ctx context.Context, email string) (bool, error) {
+	detail, err := c.GetClient(ctx, email)
+	if err != nil {
+		return false, err
+	}
+	enabled, ok := detail.Client["enable"].(bool)
+	if !ok {
+		return false, fmt.Errorf("client %q response has no boolean enable field", email)
+	}
+	return !enabled, nil
 }
 
 func (c *Client) DisableClient(ctx context.Context, email string) error {
@@ -228,7 +248,7 @@ func (c *Client) disableClientLegacy(ctx context.Context, email string) error {
 		return fmt.Errorf("client %q not found in response", email)
 	}
 	detail.Client["enable"] = false
-	return c.do(ctx, http.MethodPost, "/panel/api/clients/update/"+url.PathEscape(email), detail.Client, nil)
+	return c.do(ctx, http.MethodPost, clientEndpoint("update", email), detail.Client, nil)
 }
 
 func (c *Client) RestartXray(ctx context.Context) error {
@@ -236,6 +256,10 @@ func (c *Client) RestartXray(ctx context.Context) error {
 }
 
 func (c *Client) do(ctx context.Context, method string, endpoint string, body any, out any) error {
+	if c.usesLogin() {
+		c.authMu.Lock()
+		defer c.authMu.Unlock()
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if c.usesLogin() {
 			if err := c.ensureLogin(ctx); err != nil {
@@ -243,10 +267,13 @@ func (c *Client) do(ctx context.Context, method string, endpoint string, body an
 			}
 		}
 		err := c.doRaw(ctx, method, endpoint, body, out)
-		if !c.usesLogin() || attempt > 0 || !isAuthRetryable(err) {
+		if !c.usesLogin() || !isAuthRetryable(err) {
 			return err
 		}
 		c.clearLogin()
+		if attempt > 0 {
+			return err
+		}
 	}
 	return nil
 }
@@ -262,6 +289,7 @@ func (c *Client) ensureLogin(ctx context.Context) error {
 	csrfToken, err := c.fetchCSRFToken(ctx)
 	if err != nil {
 		if !isStatus(err, http.StatusNotFound) {
+			c.clearLogin()
 			return err
 		}
 	} else {
@@ -275,7 +303,18 @@ func (c *Client) ensureLogin(ctx context.Context) error {
 		Password:      c.password,
 		TwoFactorCode: c.twoFactor,
 	}, nil); err != nil {
+		c.clearLogin()
 		return err
+	}
+	if csrfToken != "" {
+		freshToken, err := c.fetchCSRFToken(ctx)
+		if err != nil {
+			c.clearLogin()
+			return err
+		}
+		c.mu.Lock()
+		c.csrfToken = freshToken
+		c.mu.Unlock()
 	}
 
 	c.mu.Lock()
@@ -308,10 +347,21 @@ func (c *Client) usesLogin() bool {
 
 func (c *Client) doRaw(ctx context.Context, method string, endpoint string, body any, out any) error {
 	reqURL := *c.baseURL
-	basePath := strings.TrimRight(reqURL.Path, "/")
-	reqURL.Path = path.Join(basePath, endpoint)
+	endpoint, query, _ := strings.Cut(endpoint, "?")
+	if query != "" {
+		reqURL.RawQuery = query
+	}
+	basePath := strings.TrimRight(reqURL.EscapedPath(), "/")
+	escapedPath := path.Join(basePath, endpoint)
+	decodedPath, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return err
+	}
+	reqURL.Path = decodedPath
+	reqURL.RawPath = escapedPath
 	if strings.HasSuffix(endpoint, "/") && !strings.HasSuffix(reqURL.Path, "/") {
 		reqURL.Path += "/"
+		reqURL.RawPath += "/"
 	}
 
 	var reader io.Reader
@@ -352,7 +402,7 @@ func (c *Client) doRaw(ctx context.Context, method string, endpoint string, body
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return statusError{status: resp.StatusCode, body: strings.TrimSpace(string(data))}
+		return statusError{status: resp.StatusCode}
 	}
 
 	var apiResp APIResponse

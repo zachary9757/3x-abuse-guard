@@ -3,6 +3,7 @@ package detector
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -48,17 +49,23 @@ type Finding struct {
 }
 
 type observation struct {
-	at     time.Time
-	port   int
-	target string
+	at   time.Time
+	port int
+}
+
+type windowHistory struct {
+	entries []observation
+	head    int
+	latest  time.Time
+	ports   map[int]int
 }
 
 type Pipeline struct {
 	cfg Config
 
-	portScanHistory map[string][]observation
+	portScanHistory map[string]*windowHistory
 	portScanLast    map[string]time.Time
-	rateHistory     map[string][]observation
+	rateHistory     map[string]*windowHistory
 	rateLast        map[string]time.Time
 }
 
@@ -94,9 +101,9 @@ func NewPipeline(cfg Config) *Pipeline {
 	cfg = withDefaults(cfg)
 	return &Pipeline{
 		cfg:             cfg,
-		portScanHistory: make(map[string][]observation),
+		portScanHistory: make(map[string]*windowHistory),
 		portScanLast:    make(map[string]time.Time),
-		rateHistory:     make(map[string][]observation),
+		rateHistory:     make(map[string]*windowHistory),
 		rateLast:        make(map[string]time.Time),
 	}
 }
@@ -145,25 +152,18 @@ func (p *Pipeline) Cleanup(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	p.pruneHistory(p.portScanHistory, now.Add(-minutes(p.cfg.PortScan.WindowMinutes, 5)))
-	p.pruneHistory(p.rateHistory, now.Add(-minutes(p.cfg.ConnectionRate.WindowMinutes, 5)))
+	pruneHistory(p.portScanHistory, now, minutes(p.cfg.PortScan.WindowMinutes, 5))
+	pruneHistory(p.rateHistory, now, minutes(p.cfg.ConnectionRate.WindowMinutes, 5))
 	pruneTimes(p.portScanLast, now.Add(-minutes(p.cfg.PortScan.CooldownMinutes, 5)))
 	pruneTimes(p.rateLast, now.Add(-minutes(p.cfg.ConnectionRate.CooldownMinutes, 5)))
 }
 
-func (p *Pipeline) pruneHistory(history map[string][]observation, cutoff time.Time) {
-	for key, observations := range history {
-		kept := observations[:0]
-		for _, obs := range observations {
-			if !obs.at.Before(cutoff) {
-				kept = append(kept, obs)
-			}
-		}
-		if len(kept) == 0 {
+func pruneHistory(history map[string]*windowHistory, now time.Time, window time.Duration) {
+	for key, state := range history {
+		state.advance(now, window)
+		if state.head == len(state.entries) {
 			delete(history, key)
-			continue
 		}
-		history[key] = kept
 	}
 }
 
@@ -182,15 +182,13 @@ func (p *Pipeline) detectPortScan(ev logwatch.Event, now time.Time) (Finding, bo
 	}
 	key := actorKey(ev)
 	window := minutes(p.cfg.PortScan.WindowMinutes, 5)
-	cutoff := now.Add(-window)
-	observations := appendRecent(p.portScanHistory[key], cutoff, observation{at: now, port: port, target: ev.Target})
-	p.portScanHistory[key] = observations
-
-	ports := map[int]struct{}{}
-	for _, obs := range observations {
-		ports[obs.port] = struct{}{}
+	state := p.portScanHistory[key]
+	if state == nil {
+		state = &windowHistory{ports: make(map[int]int)}
+		p.portScanHistory[key] = state
 	}
-	if len(ports) < defaultInt(p.cfg.PortScan.DistinctPorts, 8) {
+	_, distinct := state.add(now, window, port)
+	if distinct < defaultInt(p.cfg.PortScan.DistinctPorts, 8) {
 		return Finding{}, false
 	}
 	if !cooldownReady(p.portScanLast[key], now, minutes(p.cfg.PortScan.CooldownMinutes, 5)) {
@@ -200,7 +198,7 @@ func (p *Pipeline) detectPortScan(ev logwatch.Event, now time.Time) (Finding, bo
 	return Finding{
 		Kind:      "port_scan",
 		Score:     p.cfg.PortScan.Score,
-		Reason:    fmt.Sprintf("distinct destination ports in window: %d", len(ports)),
+		Reason:    fmt.Sprintf("distinct destination ports in window: %d", distinct),
 		CreatedAt: now,
 	}, true
 }
@@ -208,12 +206,15 @@ func (p *Pipeline) detectPortScan(ev logwatch.Event, now time.Time) (Finding, bo
 func (p *Pipeline) detectConnectionRate(ev logwatch.Event, now time.Time) (Finding, bool) {
 	key := actorKey(ev)
 	window := minutes(p.cfg.ConnectionRate.WindowMinutes, 5)
-	cutoff := now.Add(-window)
-	observations := appendRecent(p.rateHistory[key], cutoff, observation{at: now, target: ev.Target})
-	p.rateHistory[key] = observations
+	state := p.rateHistory[key]
+	if state == nil {
+		state = &windowHistory{}
+		p.rateHistory[key] = state
+	}
+	count, _ := state.add(now, window, 0)
 
 	threshold := defaultInt(p.cfg.ConnectionRate.MaxConnections, 300)
-	if len(observations) < threshold {
+	if count < threshold {
 		return Finding{}, false
 	}
 	if !cooldownReady(p.rateLast[key], now, minutes(p.cfg.ConnectionRate.CooldownMinutes, 5)) {
@@ -223,7 +224,7 @@ func (p *Pipeline) detectConnectionRate(ev logwatch.Event, now time.Time) (Findi
 	return Finding{
 		Kind:      "connection_rate",
 		Score:     p.cfg.ConnectionRate.Score,
-		Reason:    fmt.Sprintf("connections in window: %d", len(observations)),
+		Reason:    fmt.Sprintf("connections in window: %d", count),
 		CreatedAt: now,
 	}, true
 }
@@ -253,26 +254,14 @@ func parsePort(port string) (int, bool) {
 
 func withDefaults(cfg Config) Config {
 	def := DefaultConfig()
-	if !cfg.Torrent.Enabled && cfg.Torrent.Score == 0 {
-		cfg.Torrent = def.Torrent
-	}
 	if cfg.Torrent.Score <= 0 {
 		cfg.Torrent.Score = def.Torrent.Score
-	}
-	if !cfg.Blocked.Enabled && cfg.Blocked.Score == 0 {
-		cfg.Blocked = def.Blocked
 	}
 	if cfg.Blocked.Score <= 0 {
 		cfg.Blocked.Score = def.Blocked.Score
 	}
-	if !cfg.PortScan.Enabled && cfg.PortScan.Score == 0 && cfg.PortScan.DistinctPorts == 0 {
-		cfg.PortScan = def.PortScan
-	}
 	if cfg.PortScan.Score <= 0 {
 		cfg.PortScan.Score = def.PortScan.Score
-	}
-	if !cfg.ConnectionRate.Enabled && cfg.ConnectionRate.Score == 0 && cfg.ConnectionRate.MaxConnections == 0 {
-		cfg.ConnectionRate = def.ConnectionRate
 	}
 	if cfg.ConnectionRate.Score <= 0 {
 		cfg.ConnectionRate.Score = def.ConnectionRate.Score
@@ -280,14 +269,73 @@ func withDefaults(cfg Config) Config {
 	return cfg
 }
 
-func appendRecent(history []observation, cutoff time.Time, next observation) []observation {
-	out := history[:0]
-	for _, obs := range history {
-		if !obs.at.Before(cutoff) {
-			out = append(out, obs)
-		}
+func (h *windowHistory) advance(now time.Time, window time.Duration) {
+	if now.Before(h.latest) {
+		return
 	}
-	return append(out, next)
+	h.latest = now
+	cutoff := now.Add(-window)
+	for h.head < len(h.entries) && h.entries[h.head].at.Before(cutoff) {
+		if h.ports != nil {
+			port := h.entries[h.head].port
+			h.ports[port]--
+			if h.ports[port] == 0 {
+				delete(h.ports, port)
+			}
+		}
+		h.head++
+	}
+	if h.head == len(h.entries) {
+		h.entries = nil
+		h.head = 0
+	} else if h.head >= 64 && h.head >= len(h.entries)/2 {
+		copy(h.entries, h.entries[h.head:])
+		h.entries = h.entries[:len(h.entries)-h.head]
+		h.head = 0
+	}
+}
+
+func (h *windowHistory) add(now time.Time, window time.Duration, port int) (int, int) {
+	if !now.Before(h.latest) {
+		h.advance(now, window)
+		h.entries = append(h.entries, observation{at: now, port: port})
+		if h.ports != nil {
+			h.ports[port]++
+			return len(h.entries) - h.head, len(h.ports)
+		}
+		return len(h.entries) - h.head, 0
+	}
+
+	// A late event is evaluated at its own time. Future observations stay stored
+	// for later events, but must not contribute to this event's window.
+	start := h.head + sort.Search(len(h.entries)-h.head, func(i int) bool {
+		return !h.entries[h.head+i].at.Before(now.Add(-window))
+	})
+	end := h.head + sort.Search(len(h.entries)-h.head, func(i int) bool {
+		return h.entries[h.head+i].at.After(now)
+	})
+	count := end - start + 1
+	if h.ports == nil {
+		if !now.Before(h.latest.Add(-window)) {
+			h.insert(end, observation{at: now})
+		}
+		return count, 0
+	}
+	ports := map[int]struct{}{port: {}}
+	for _, obs := range h.entries[start:end] {
+		ports[obs.port] = struct{}{}
+	}
+	if !now.Before(h.latest.Add(-window)) {
+		h.insert(end, observation{at: now, port: port})
+		h.ports[port]++
+	}
+	return count, len(ports)
+}
+
+func (h *windowHistory) insert(index int, obs observation) {
+	h.entries = append(h.entries, observation{})
+	copy(h.entries[index+1:], h.entries[index:])
+	h.entries[index] = obs
 }
 
 func cooldownReady(last time.Time, now time.Time, cooldown time.Duration) bool {

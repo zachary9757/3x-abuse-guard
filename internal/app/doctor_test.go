@@ -285,9 +285,9 @@ func TestInspectNativeTUIC(t *testing.T) {
 		wantOK    bool
 		message   string
 	}{
-		{"none", nil, nil, true, "no un-attributable"},
-		{"disabled", []panel.Inbound{{Enable: false, Protocol: "tuic", Tag: "tuic-1"}}, nil, true, "no un-attributable"},
-		{"remote node", []panel.Inbound{{Enable: true, Protocol: "tuic", Tag: "tuic-1", NodeID: &nodeID}}, nil, true, "no un-attributable"},
+		{"none", nil, nil, true, "relay structure"},
+		{"disabled", []panel.Inbound{{Enable: false, Protocol: "tuic", Tag: "tuic-1"}}, nil, true, "relay structure"},
+		{"remote node", []panel.Inbound{{Enable: true, Protocol: "tuic", Tag: "tuic-1", NodeID: &nodeID}}, nil, true, "relay structure"},
 		{
 			"v3.10 noauth relay",
 			[]panel.Inbound{{Enable: true, Protocol: "tuic", Tag: "tuic-1"}},
@@ -592,6 +592,87 @@ func TestExpectedAccessLogComparesAbsolutePaths(t *testing.T) {
 	ok, _ = hasExpectedAccessLog(map[string]any{"log": map[string]any{"access": "access.log"}}, "/var/log/x-ui/access.log")
 	if !ok {
 		t.Fatal("filename-only panel config should remain compatible")
+	}
+}
+
+func TestDoctorRejectsDirectoryAccessLog(t *testing.T) {
+	cfg := config.Default()
+	cfg.Xray.AccessLog = t.TempDir()
+	// The local file check runs before panel authentication.
+	check := findCheck(t, Doctor(context.Background(), cfg), "access log")
+	if check.OK || !strings.Contains(check.Message, "regular file") {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestInspectXrayConfigRejectsMaskedLogAndMetadataOnly(t *testing.T) {
+	x := compatibilityConfig()
+	x["log"].(map[string]any)["maskAddress"] = "half"
+	x["inbounds"].([]any)[1].(map[string]any)["sniffing"].(map[string]any)["metadataOnly"] = true
+	checks := inspectXrayConfig(x, config.Default())
+	for _, name := range []string{"xray access log", "sniffing"} {
+		if check := findCheck(t, checks, name); check.OK {
+			t.Fatalf("%s passed: %+v", name, check)
+		}
+	}
+}
+
+func TestInspectXrayConfigRejectsFullCoverageAndConstrainedBittorrent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule map[string]any
+	}{
+		{"all networks", map[string]any{"network": "tcp,udp", "outboundTag": "direct"}},
+		{"all ports", map[string]any{"port": "0-65535", "outboundTag": "direct"}},
+		{"constrained BT", map[string]any{"protocol": []any{"bittorrent"}, "inboundTag": []any{"inbound-1"}, "outboundTag": "TORRENT"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := compatibilityConfig()
+			routing := x["routing"].(map[string]any)
+			rules := list(routing["rules"])
+			routing["rules"] = append([]any{tc.rule}, rules...)
+			check := findCheck(t, inspectXrayConfig(x, config.Default()), "routing TORRENT")
+			if check.OK {
+				t.Fatalf("check passed: %+v", check)
+			}
+			if tc.name != "constrained BT" {
+				blocked := findCheck(t, inspectXrayConfig(x, config.Default()), "routing blocked")
+				if blocked.OK {
+					t.Fatalf("blocked check passed: %+v", blocked)
+				}
+			}
+		})
+	}
+}
+
+func TestRecentAccessLogIdentitySample(t *testing.T) {
+	cfg := config.Default()
+	cfg.Xray.AccessLog = filepath.Join(t.TempDir(), "access.log")
+	generated := map[string]any{"inbounds": []any{amneziaWGRelay(true)}}
+	inbounds := []panel.Inbound{{Enable: true, Protocol: "amneziawg", Tag: "inbound-1"}}
+	now := time.Now()
+	for _, tc := range []struct {
+		name, content string
+		wantOK        bool
+		message       string
+	}{
+		{"no sample", "", false, "unknown"},
+		{"old", "2001/01/01 00:00:00 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "latest=unknown"},
+		{"future", "2099/01/01 00:00:00 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "latest=unknown"},
+		{"identified", "2026/06/10 09:00:58 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", true, "latest=" + now.Format("2006-01-02 15:04:05")},
+		{"missing email", "2026/06/10 09:00:58 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct]\n", false, "missing email=1"},
+		{"unparsed", "garbage secret token\n2026/06/10 09:00:58 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "unparsed=1"},
+		{"partial last line ignored", "2026/06/10 09:00:58 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\nunfinished secret", true, "unparsed=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(cfg.Xray.AccessLog, []byte(strings.ReplaceAll(tc.content, "2026/06/10 09:00:58", now.Format("2006/01/02 15:04:05"))), 0600); err != nil {
+				t.Fatal(err)
+			}
+			check := inspectRecentAccessLog(cfg, inbounds, generated)
+			if check.OK != tc.wantOK || !strings.Contains(check.Message, tc.message) || strings.Contains(check.Message, "secret") || strings.Contains(check.Message, "alice") {
+				t.Fatalf("check = %+v", check)
+			}
+		})
 	}
 }
 

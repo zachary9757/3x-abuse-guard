@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -21,8 +22,8 @@ type Panel interface {
 
 type Store interface {
 	RecordEvent(rec state.EventRecord) (state.EventRecord, error)
-	SumScores(email string, sourceIP string, profile string, since time.Time) (int, error)
-	SumScoresForKind(email string, sourceIP string, profile string, kind string, since time.Time) (int, error)
+	SumScores(state.ScoreQuery) (int, error)
+	LockBans(context.Context) (func(), error)
 	UpsertBan(rec state.BanRecord) error
 }
 
@@ -35,6 +36,9 @@ type Config struct {
 	BlockedNotifyAfter     int
 	BypassIPs              []string
 	ObserveOnly            bool
+	NoopFirewall           bool
+	Backend, Chain         string
+	DisableQueue           *DisableQueue
 	Detectors              detector.Config
 	Profiles               map[string]Profile
 	Assignments            Assignments
@@ -82,6 +86,9 @@ func NewEngine(cfg Config, store Store, fw firewall.Firewall, panel Panel, notif
 	if logger == nil {
 		logger = log.Default()
 	}
+	if cfg.Detectors == (detector.Config{}) {
+		cfg.Detectors = detector.DefaultConfig()
+	}
 	cfg.Detectors.Torrent.BlockIPOnHit = cfg.TorrentBlockOnFirstHit
 	pipeline := detector.NewPipeline(cfg.Detectors)
 	cfg.Detectors = pipeline.Config()
@@ -117,25 +124,34 @@ func (e *Engine) Handle(ctx context.Context, ev logwatch.Event) error {
 }
 
 func (e *Engine) HandleWithDelivery(ctx context.Context, ev logwatch.Event, deliver notify.Delivery) error {
-	bypassIPBlock := e.isBypassed(ev.SourceIP)
+	bypassIPBlock := IsBypassed(ev.SourceIP, e.cfg.BypassIPs)
 	if bypassIPBlock && ev.Email == "" {
-		e.logger.Printf("skip bypassed ip %s without client identity for %s", ev.SourceIP, ev.Kind)
 		return nil
 	}
 
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
 	}
+	now := time.Now()
+	if ev.Time.Before(now.Add(-e.cfg.Window)) || ev.Time.After(now.Add(time.Minute)) {
+		return nil
+	}
 	findings := e.pipeline.Detect(ev, ev.Time)
 	if len(findings) == 0 {
 		return nil
 	}
+	var failures []error
 	for _, finding := range findings {
-		if err := e.applyFinding(ctx, ev, finding, bypassIPBlock, deliver); err != nil {
-			return err
+		if err := e.applyFinding(ctx, ev, finding, bypassIPBlock || ev.UntrustedSource || ev.SourceNetwork == "udp", deliver); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
+}
+
+func (e *Engine) CanRestore(ban state.BanRecord) bool {
+	p := e.profileFor(logwatch.Event{Email: ban.Email, Inbound: ban.Inbound}, ban.Kind)
+	return !e.cfg.ObserveOnly && !e.cfg.NoopFirewall && p.Name != "observe" && p.BlockIPScore > 0 && !IsBypassed(ban.IP, e.cfg.BypassIPs)
 }
 
 func (e *Engine) Cleanup(now time.Time) {
@@ -160,6 +176,7 @@ func pruneActionTimes(values map[string]time.Time, cutoff time.Time) {
 
 func (e *Engine) applyFinding(ctx context.Context, ev logwatch.Event, finding detector.Finding, bypassIPBlock bool, deliver notify.Delivery) error {
 	profile := e.profileFor(ev, finding.Kind)
+	observed := e.cfg.ObserveOnly || profile.Name == "observe" || (ev.Email == "" && bypassIPBlock)
 	if _, err := e.store.RecordEvent(state.EventRecord{
 		Kind:      finding.Kind,
 		Score:     finding.Score,
@@ -172,15 +189,18 @@ func (e *Engine) applyFinding(ctx context.Context, ev logwatch.Event, finding de
 		Outbound:  ev.Outbound,
 		CreatedAt: finding.CreatedAt,
 		Raw:       ev.Raw,
+		Observed:  observed,
 	}); err != nil {
 		return err
 	}
-	total, err := e.store.SumScores(ev.Email, ev.SourceIP, profile.Name, finding.CreatedAt.Add(-e.cfg.Window))
+	query := state.ScoreQuery{Email: ev.Email, SourceIP: ev.SourceIP, Profile: profile.Name, Since: finding.CreatedAt.Add(-e.cfg.Window), Through: finding.CreatedAt, Observed: observed}
+	total, err := e.store.SumScores(query)
 	if err != nil {
 		return err
 	}
 	if previousProfile := e.cfg.ScoreProfileAliases[profile.Name]; previousProfile != "" && previousProfile != profile.Name {
-		previousTotal, err := e.store.SumScoresForKind(ev.Email, ev.SourceIP, previousProfile, finding.Kind, finding.CreatedAt.Add(-e.cfg.Window))
+		query.Profile, query.Kind = previousProfile, finding.Kind
+		previousTotal, err := e.store.SumScores(query)
 		if err != nil {
 			return err
 		}
@@ -190,50 +210,56 @@ func (e *Engine) applyFinding(ctx context.Context, ev logwatch.Event, finding de
 	if profile.NotifyScore > 0 && total >= profile.NotifyScore {
 		e.notifyOnce(ev, finding, profile, total, profile.NotifyScore, fmt.Sprintf("%s score threshold reached: %d", profile.Name, total), finding.CreatedAt, deliver)
 	}
-	shouldBlockIP := finding.BlockIP || (profile.BlockIPScore > 0 && total >= profile.BlockIPScore)
-	if !e.cfg.ObserveOnly && shouldBlockIP && !bypassIPBlock {
-		threshold := profile.BlockIPScore
-		if threshold == 0 && finding.BlockIP {
-			threshold = finding.Score
-		}
-		if err := e.blockIP(ctx, ev, finding, profile, total, threshold, deliver); err != nil {
-			return err
+	if observed {
+		return nil
+	}
+	// A disabled first-hit shortcut must also suppress a single high-scoring hit.
+	reached := total >= profile.BlockIPScore && (finding.Kind != "torrent" || total > finding.Score)
+	var disableErr, blockErr error
+	if ev.Email != "" && profile.DisableClientScore > 0 && total >= profile.DisableClientScore {
+		reason := fmt.Sprintf("%s score threshold reached: %d", finding.Kind, total)
+		if q := e.cfg.DisableQueue; q != nil {
+			disableErr = q.Enqueue(notificationEvent("disable_requested", ev, finding, profile, total, profile.DisableClientScore, reason, finding.CreatedAt))
+		} else if e.panel != nil {
+			disableErr = e.disableClientOnce(ctx, ev, finding, profile, total, profile.DisableClientScore, reason, deliver)
 		}
 	}
-	if !e.cfg.ObserveOnly && ev.Email != "" && e.panel != nil && profile.DisableClientScore > 0 && total >= profile.DisableClientScore {
-		return e.disableClientOnce(ctx, ev, finding, profile, total, profile.DisableClientScore, fmt.Sprintf("%s score threshold reached: %d", finding.Kind, total), deliver)
+	if !e.cfg.NoopFirewall && !bypassIPBlock && profile.BlockIPScore > 0 && (finding.BlockIP || reached) {
+		blockErr = e.blockIP(ctx, ev, finding, profile, total, profile.BlockIPScore, deliver)
 	}
-	return nil
+	return errors.Join(disableErr, blockErr)
 }
 
 func (e *Engine) blockIP(ctx context.Context, ev logwatch.Event, finding detector.Finding, profile Profile, score int, threshold int, deliver notify.Delivery) error {
-	expiresAt := time.Now().Add(e.cfg.BlockDuration)
-	if err := e.fw.Block(ctx, ev.SourceIP); err != nil {
+	unlock, err := e.store.LockBans(ctx)
+	if err != nil {
 		return err
+	}
+	defer unlock()
+	now := time.Now()
+	ban := state.BanRecord{IP: ev.SourceIP, Inbound: ev.Inbound, Kind: finding.Kind, Email: ev.Email, Reason: finding.Reason, CreatedAt: now, ExpiresAt: now.Add(e.cfg.BlockDuration), Backend: e.cfg.Backend, Chain: e.cfg.Chain, Pending: true}
+	// Commit the intent before touching the kernel. A crash at any later step
+	// leaves enough information to retry or expire the rule.
+	if err := e.store.UpsertBan(ban); err != nil {
+		return fmt.Errorf("record IP block intent: %w", err)
+	}
+	if err := e.fw.Block(ctx, ev.SourceIP); err != nil {
+		return fmt.Errorf("IP block pending: %w", err)
+	}
+	ban.Pending = false
+	if err := e.store.UpsertBan(ban); err != nil {
+		return fmt.Errorf("confirm IP block: %w", err)
 	}
 	if err := e.fw.DropConnections(ctx, ev.SourceIP); err != nil {
 		e.logger.Printf("drop existing connections failed for ip=%s: %v", ev.SourceIP, err)
 	}
-	if err := e.store.UpsertBan(state.BanRecord{
-		IP:        ev.SourceIP,
-		Email:     ev.Email,
-		Reason:    finding.Reason,
-		CreatedAt: time.Now(),
-		ExpiresAt: expiresAt,
-	}); err != nil {
-		// Keep the firewall fail-closed. The rule may have existed before this
-		// finding, so blindly deleting it could remove an active protection.
-		return err
-	}
-	deliver(notificationEvent("ip_blocked", ev, finding, profile, score, threshold, finding.Reason, time.Now()), func(err error) {
-		e.logger.Printf("notify ip block failed: %v", err)
-	})
-	e.logger.Printf("blocked ip=%s email=%s reason=%s until=%s", ev.SourceIP, ev.Email, finding.Reason, expiresAt.Format(time.RFC3339))
+	deliver(notificationEvent("ip_blocked", ev, finding, profile, score, threshold, finding.Reason, time.Now()), func(err error) { e.logger.Printf("notify ip block failed: %v", err) })
+	e.logger.Printf("blocked ip=%s email=%s reason=%s until=%s", ev.SourceIP, ev.Email, finding.Reason, ban.ExpiresAt.Format(time.RFC3339))
 	return nil
 }
 
 func (e *Engine) notifyOnce(ev logwatch.Event, finding detector.Finding, profile Profile, score int, threshold int, reason string, now time.Time, deliver notify.Delivery) {
-	key := actorKey(ev) + ":" + finding.Kind + ":notify"
+	key := actorKey(ev) + ":" + profile.Name + ":" + finding.Kind + ":notify"
 	e.mu.Lock()
 	last, ok := e.notified[key]
 	if ok && now.Sub(last) < e.cfg.Window {
@@ -299,12 +325,15 @@ func notificationEvent(action string, ev logwatch.Event, finding detector.Findin
 	}
 }
 
-func (e *Engine) isBypassed(ip string) bool {
+func IsBypassed(ip string, bypass []string) bool {
 	parsed := net.ParseIP(ip)
-	if parsed == nil {
-		return false
+	if parsed == nil || !parsed.IsGlobalUnicast() || parsed.IsPrivate() {
+		return true
 	}
-	for _, item := range e.cfg.BypassIPs {
+	if v4 := parsed.To4(); v4 != nil && v4[0] == 100 && v4[1]&192 == 64 {
+		return true
+	}
+	for _, item := range bypass {
 		if item == "" {
 			continue
 		}
@@ -319,16 +348,26 @@ func (e *Engine) isBypassed(ip string) bool {
 }
 
 func (e *Engine) profileFor(ev logwatch.Event, kind string) Profile {
-	if name := e.cfg.Assignments.Emails[ev.Email]; name != "" {
-		return e.profileByName(name)
+	a := e.cfg.Assignments
+	if a.Emails[ev.Email] == "observe" || a.Inbounds[ev.Inbound] == "observe" || a.Traffic[kind] == "observe" {
+		return e.profileByName("observe")
 	}
-	if name := e.cfg.Assignments.Inbounds[ev.Inbound]; name != "" {
-		return e.profileByName(name)
+	name := a.Emails[ev.Email]
+	if name == "" {
+		name = a.Inbounds[ev.Inbound]
 	}
-	if name := e.cfg.Assignments.Traffic[kind]; name != "" {
-		return e.profileByName(name)
+	traffic := a.Traffic[kind]
+	// An account override must not promote notify-only traffic to enforcement.
+	if name != "" && kind != "torrent" && traffic != "" {
+		base := e.profileByName(traffic)
+		if base.BlockIPScore == 0 && base.DisableClientScore == 0 {
+			return base
+		}
 	}
-	return e.profileByName("default")
+	if name == "" {
+		name = traffic
+	}
+	return e.profileByName(name)
 }
 
 func (e *Engine) profileByName(name string) Profile {
@@ -348,6 +387,9 @@ func normalizeProfiles(cfg Config) map[string]Profile {
 	}
 	if _, ok := profiles["default"]; !ok {
 		profiles["default"] = defaultProfile(cfg)
+	}
+	if _, ok := profiles["observe"]; !ok {
+		profiles["observe"] = Profile{Name: "observe", NotifyScore: 50}
 	}
 	if _, ok := profiles["blocked_watch"]; !ok {
 		profiles["blocked_watch"] = blockedWatchProfile()
