@@ -55,9 +55,12 @@ a labelled test message to configured receivers.
 
 ## `doctor` reports incomplete log evidence
 
-Check the last 64 KiB of the host log. Only complete lines from the last
-24 hours qualify, allowing up to one minute of forward clock skew. Check
-the time zone shared by Guard and Xray. Generate ordinary traffic on each
+Check the last 64 KiB of the host log. Only complete lines within the policy
+window (up to 24 hours) qualify, allowing one minute of forward clock skew.
+Compare the timestamp on a fresh log line with the file modification time.
+If Xray writes UTC on a non-UTC host, set `TZ=UTC` in the Guard environment
+file and restart Guard. Use `3x-abuse-guardctl doctor` to load the same
+environment as the service. Generate ordinary traffic on each
 enabled local inbound. Confirm an actual email in the matching record.
 Missing samples are unknown. For masked sources, the account can still be
 scored when an email is present. IP blocking requires an unmasked source,

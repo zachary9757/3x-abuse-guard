@@ -28,6 +28,10 @@ type Config struct {
 	Policy    PolicyConfig    `yaml:"policy"`
 	Notify    NotifyConfig    `yaml:"notify"`
 	State     StateConfig     `yaml:"state"`
+	// Old installer templates included logging.dir. The daemon uses journald.
+	LegacyLogging struct {
+		Dir string `yaml:"dir"`
+	} `yaml:"logging,omitempty"`
 }
 
 type PanelConfig struct {
@@ -39,6 +43,7 @@ type PanelConfig struct {
 	TwoFactorCodeEnv   string `yaml:"two_factor_code_env"`
 	TimeoutSeconds     int    `yaml:"timeout_seconds"`
 	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
+	LegacyRestartXray  bool   `yaml:"restart_xray,omitempty"` // Accepted for upgrades only. Guard never restarts Xray.
 }
 
 type XrayConfig struct {

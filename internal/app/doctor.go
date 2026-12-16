@@ -250,6 +250,7 @@ func inspectRecentAccessLog(cfg config.Config, inbounds []panel.Inbound, generat
 		}
 	}
 	now := time.Now()
+	window := min(cfg.PolicyWindow(), 24*time.Hour)
 	unparsed, outsideWindow := 0, 0
 	for _, line := range bytes.Split(buffer, []byte{'\n'}) {
 		if len(bytes.TrimSpace(line)) == 0 {
@@ -264,7 +265,7 @@ func inspectRecentAccessLog(cfg config.Config, inbounds []panel.Inbound, generat
 		if entry == nil {
 			continue
 		}
-		if event.Time.Before(now.Add(-24*time.Hour)) || event.Time.After(now.Add(time.Minute)) {
+		if event.Time.Before(now.Add(-window)) || event.Time.After(now.Add(time.Minute)) {
 			outsideWindow++
 			continue
 		}
@@ -288,7 +289,7 @@ func inspectRecentAccessLog(cfg config.Config, inbounds []panel.Inbound, generat
 		messages = append(messages, fmt.Sprintf("%s latest=%s, samples=%d, missing email=%d", tag, entry.latest, entry.count, entry.missing))
 	}
 	sort.Strings(messages)
-	return Check{"recent access log", ok, fmt.Sprintf("unparsed=%d; outside 24h window=%d; %s", unparsed, outsideWindow, strings.Join(messages, "; "))}
+	return Check{"recent access log", ok, fmt.Sprintf("unparsed=%d; outside %s window=%d; %s", unparsed, window, outsideWindow, strings.Join(messages, "; "))}
 }
 
 func inspectXrayConfig(xrayConfig map[string]any, cfg config.Config) []Check {

@@ -80,6 +80,16 @@ func TestLoadEmptyKeepsDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadLegacyInstallerKeys(t *testing.T) {
+	cfg, err := loadYAML(t, "panel:\n  restart_xray: false\nlogging:\n  dir: /var/log/3x-abuse-guard\n")
+	if err != nil || cfg.Panel.BaseURL != Default().Panel.BaseURL || cfg.Policy.Mode != "balanced" {
+		t.Fatalf("legacy installer configuration: %v", err)
+	}
+	if _, err := loadYAML(t, "logging:\n  dire: /tmp\n"); err == nil {
+		t.Fatal("unknown legacy key accepted")
+	}
+}
+
 func TestLoadLegacyHitCounts(t *testing.T) {
 	_, err := loadYAML(t, "policy:\n  torrent_disable_client_after: 0\n  blocked_disable_client_after: 1\n  blocked_notify_after: 2\n")
 	if err != nil {

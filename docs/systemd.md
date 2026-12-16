@@ -61,6 +61,12 @@ When upgrading with `scripts/install.sh`, existing configuration and credentials
 
 ### Upgrade and rollback
 
+Before stopping Guard, check the timestamp on a fresh access log record
+against the service time zone. For UTC records, set `TZ=UTC` in the Guard
+environment file if needed. The retired installer keys `panel.restart_xray`
+and `logging.dir` are accepted without effect. Other unknown keys stop the
+upgrade.
+
 1. Stop the service for a consistent backup. Keep restricted copies of the binary,
    wrapper, service unit, YAML, environment file and bbolt database. Record
    current client states and this project's firewall rules. Resume with the

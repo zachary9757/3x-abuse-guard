@@ -657,6 +657,7 @@ func TestRecentAccessLogIdentitySample(t *testing.T) {
 		message       string
 	}{
 		{"no sample", "", false, "unknown"},
+		{"outside policy window", now.Add(-8*time.Hour).Format("2006/01/02 15:04:05") + " from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "latest=unknown"},
 		{"old", "2001/01/01 00:00:00 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "latest=unknown"},
 		{"future", "2099/01/01 00:00:00 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", false, "latest=unknown"},
 		{"identified", "2026/06/10 09:00:58 from 127.0.0.1:6148 accepted tcp:example.com:443 [inbound-1 >> direct] email: alice\n", true, "latest=" + now.Format("2006-01-02 15:04:05")},

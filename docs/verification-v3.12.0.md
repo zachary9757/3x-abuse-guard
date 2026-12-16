@@ -27,6 +27,13 @@
 | 过期及未来日志被当作近期身份凭据 | `TestRecentAccessLogIdentitySample` 验证超时样本显示 unknown，当前样本按入站计数 |
 | 安装失败后原地覆盖运行中的程序可能失败 | `scripts/install_test.sh` 用硬链接检查同目录替换后原文件内容保持不变，恢复路径指向备份内容 |
 
+## 升级预检补充
+
+补充修复后再次通过全量验证，159 个顶层测试和 112 个子测试通过，无跳过。另使用 `5829c6c` 之前的示例配置和独立状态路径运行 `status` 成功。
+
+- `TestLoadLegacyInstallerKeys` 复现老安装器生成的 `panel.restart_xray` 和 `logging.dir` 被严格校验拒绝的问题。保留这两个历史字段的读取兼容，其他未知字段仍报错。
+- `TestRecentAccessLogIdentitySample` 补充 8 小时时差场景。只使用策略窗口内、最长 24 小时的样本判断身份，避免实时请求已被计分器丢弃时诊断仍然通过。
+
 ## 额外隔离联测
 
 - 使用上游实际 Web 路由、登录会话、CSRF 中间件、客户端控制器和临时 SQLite。无令牌及旧令牌均返回 403。修复后的 Guard 守护进程读取模拟 access log，跳过历史记录和未完成尾行，首条新 BT 日志后账号保持启用，第二条触发禁用。通过 API 读回以及 SQLite 的账号和入站两处记录确认 `enable=false`。使用 `noop` 时无封禁记录。
