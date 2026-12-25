@@ -57,10 +57,23 @@ a labelled test message to configured receivers.
 
 Check the last 64 KiB of the host log. Only complete lines within the policy
 window (up to 24 hours) qualify, allowing one minute of forward clock skew.
-Compare the timestamp on a fresh log line with the file modification time.
-If Xray writes UTC on a non-UTC host, set `TZ=UTC` in the Guard environment
-file and restart Guard. Use `3x-abuse-guardctl doctor` to load the same
-environment as the service. Generate ordinary traffic on each
+The local `access log` check runs before panel authentication. It shows the
+process time zone and compares the final complete record with the file's
+modification time. If a write within five minutes differs by a nonzero multiple
+of 15 minutes up to 26 hours (within one minute), both the current binary's
+`install` and `doctor` report a possible clock mismatch. Check delayed or
+copied logs and system clocks before changing TZ. A missing, old, partial or
+unparseable sample cannot establish the zone. Send fresh traffic and retry
+when installation says `unverified`.
+
+For example, reading Shanghai timestamps as UTC makes events appear eight
+hours ahead. The opposite mismatch can put them outside the scoring window.
+Check the Xray process or container, then [match the log clock](systemd.md#match-the-xray-log-clock).
+Restart Guard after manual edits. Check the journal for `outside policy window`
+warnings. A restart does not replay missed events.
+
+Use `3x-abuse-guardctl doctor` to clear the caller's TZ and load the Guard
+environment file. Generate ordinary traffic on each
 enabled local inbound. Confirm an actual email in the matching record.
 Missing samples are unknown. For masked sources, the account can still be
 scored when an email is present. IP blocking requires an unmasked source,

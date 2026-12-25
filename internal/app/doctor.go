@@ -33,6 +33,44 @@ func openLog(path string) (*os.File, error) {
 	return os.Open(path)
 }
 
+// Only the final complete record can be compared with the file's write time.
+// Old files, partial writes and arbitrary delays cannot establish a time zone.
+func inspectLogClock(file *os.File, cfg config.XrayConfig, loc *time.Location) (string, error) {
+	zone := fmt.Sprintf("TZ=%s (%s)", loc, time.Now().In(loc).Format("-07:00"))
+	unknown := "warning: " + zone + " unverified, run doctor after fresh Xray traffic"
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("access log must be a readable regular file")
+	}
+	if info.Size() == 0 || time.Since(info.ModTime()).Abs() > 5*time.Minute {
+		return unknown, nil
+	}
+	size := min(info.Size(), 64<<10)
+	buf := make([]byte, size)
+	if _, err := file.ReadAt(buf, info.Size()-size); err != nil || buf[len(buf)-1] != '\n' {
+		return unknown, nil
+	}
+	buf = buf[:len(buf)-1]
+	start := bytes.LastIndexByte(buf, '\n') + 1
+	if start == 0 && size < info.Size() {
+		return unknown, nil
+	}
+	event, ok := logwatch.ParseLineInLocation(string(buf[start:]), cfg.TorrentTag, cfg.BlockedTag, loc)
+	if !ok {
+		return unknown, nil
+	}
+	delta := event.Time.Sub(info.ModTime())
+	if delta.Abs() <= time.Minute {
+		return zone + " matches latest access log write", nil
+	}
+	// A whole quarter-hour offset is consistent with a different civil time zone.
+	offset := delta.Round(15 * time.Minute)
+	if offset.Abs() <= 26*time.Hour && (delta-offset).Abs() <= time.Minute {
+		return "", fmt.Errorf("%s: latest access log timestamp differs from file mtime by about %s. Check Xray TZ, clock and log delivery. Set TZ in the Guard env file or use --log-timezone", zone, offset)
+	}
+	return unknown, nil
+}
+
 func Doctor(ctx context.Context, cfg config.Config) []Check {
 	effective := buildPolicyConfig(cfg)
 	checks := []Check{{"policy", true, fmt.Sprintf("mode=%s backend=%s; email > inbound > traffic > default; notify-only low confidence traffic stays protected; profiles=%+v traffic=%v", cfg.Policy.Mode, cfg.Firewall.Backend, effective.Profiles, effective.Assignments.Traffic)}}
@@ -41,11 +79,11 @@ func Doctor(ctx context.Context, cfg config.Config) []Check {
 	if err != nil {
 		checks = append(checks, Check{"access log", false, err.Error()})
 	} else {
-		info, statErr := logFile.Stat()
-		if statErr != nil || !info.Mode().IsRegular() {
-			checks = append(checks, Check{"access log", false, "access log must be a readable regular file"})
+		message, clockErr := inspectLogClock(logFile, cfg.Xray, time.Local)
+		if clockErr != nil {
+			checks = append(checks, Check{"access log", false, clockErr.Error()})
 		} else {
-			checks = append(checks, Check{"access log", true, cfg.Xray.AccessLog})
+			checks = append(checks, Check{"access log", true, cfg.Xray.AccessLog + " " + message})
 		}
 		_ = logFile.Close()
 	}

@@ -283,6 +283,7 @@ func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	var unparsed, unattributed int
+	var warnedLogTime bool
 	defer func() {
 		cancel()
 		workers.Wait()
@@ -342,13 +343,20 @@ func (a *App) Run(ctx context.Context) error {
 				unattributed++
 			}
 			a.markSource(&ev)
-			if !ev.Time.After(time.Now().Add(time.Minute)) {
+			now := time.Now()
+			future := ev.Time.After(now.Add(time.Minute))
+			if !warnedLogTime && (future || ev.Time.Before(now.Add(-a.Config.PolicyWindow()))) {
+				a.Logger.Printf("access log timestamp outside policy window (offset %s), check Xray and Guard TZ, clock and log delivery", ev.Time.Sub(now).Round(time.Second))
+				warnedLogTime = true
+			}
+			if !future {
 				a.activity.Record(ev)
 			}
 			if err := a.engine.HandleWithDelivery(ctx, ev, queue.Deliver); err != nil {
 				a.Logger.Printf("handle event failed: %v", err)
 			}
 		case <-cleanup.C:
+			warnedLogTime = false
 			if unparsed > 0 || unattributed > 0 {
 				a.Logger.Printf("log records in last interval: unparsed=%d skipped_without_identity=%d backlog=%d", unparsed, unattributed, len(lines))
 				unparsed, unattributed = 0, 0

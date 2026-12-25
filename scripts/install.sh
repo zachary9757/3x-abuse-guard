@@ -15,6 +15,7 @@ USERNAME="${THREEX_ABUSE_GUARD_USERNAME:-}"
 PASSWORD="${THREEX_ABUSE_GUARD_PASSWORD:-}"
 TWO_FACTOR_CODE="${THREEX_ABUSE_GUARD_2FA_CODE:-}"
 XRAY_ACCESS_LOG="${XRAY_ACCESS_LOG:-/var/log/x-ui/access.log}"
+LOG_TIMEZONE=""
 FIREWALL_BACKEND="${FIREWALL_BACKEND:-iptables}"
 POLICY_MODE="${POLICY_MODE:-balanced}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
@@ -38,6 +39,7 @@ SERVICE_CREATED=0
 WRAPPER_CREATED=0
 SERVICE_WAS_ACTIVE=0
 SERVICE_WAS_ENABLED=0
+SERVICE_TOUCHED=0
 
 usage() {
   cat <<'EOF'
@@ -57,6 +59,8 @@ usage() {
   --password PASSWORD        3x-ui 面板密码；也可用环境变量 THREEX_ABUSE_GUARD_PASSWORD
   --two-factor-code CODE     3x-ui 两步验证码；也可用环境变量 THREEX_ABUSE_GUARD_2FA_CODE
   --access-log PATH          Xray access log 路径，默认 /var/log/x-ui/access.log
+  --log-timezone ZONE        Xray 日志时区，如 Asia/Shanghai、UTC 或 system（跟随主机）
+                             可单独修正已有 TZ，省略时保留原值，新安装默认跟随主机
   --backend iptables|nft|noop
                              防火墙后端，默认 iptables；noop 只记录不写防火墙
   --mode balanced|strict|observe
@@ -130,6 +134,11 @@ parse_args() {
         ;;
       --access-log)
         XRAY_ACCESS_LOG="${2:-}"
+        shift 2
+        ;;
+      --log-timezone)
+        [ -n "${2:-}" ] || die "--log-timezone 不能为空"
+        LOG_TIMEZONE="$2"
         shift 2
         ;;
       --username)
@@ -223,6 +232,15 @@ validate_args() {
   esac
   [ -n "$PANEL_URL" ] || die "--panel-url 不能为空"
   [ -n "$INSTALL_DIR" ] || die "--install-dir 不能为空"
+  case "$LOG_TIMEZONE" in
+    ""|system|UTC) ;;
+    *)
+      local zone="/usr/share/zoneinfo/$LOG_TIMEZONE"
+      [[ "$LOG_TIMEZONE" =~ ^[a-zA-Z0-9_+-]+(/[a-zA-Z0-9_+-]+)*$ ]] &&
+        [ -f "$zone" ] && [ "$(head -c 4 "$zone")" = TZif ] ||
+        die "--log-timezone 需要有效的时区名称，请检查 tzdata 或使用 system"
+      ;;
+  esac
   if [ -n "$ASSET_URL" ] && [ -z "$ASSET_SHA256" ]; then
     die "使用 --asset-url 时必须同时提供 --asset-sha256"
   fi
@@ -648,7 +666,7 @@ EOF
     log "已写入配置：$CONFIG_DIR/config.yaml"
   fi
 
-  if [ "$REPLACE_CONFIG" -eq 0 ] && [ -f "$CONFIG_DIR/env" ]; then
+  if [ "$REPLACE_CONFIG" -eq 0 ] && [ -f "$CONFIG_DIR/env" ] && [ -z "$LOG_TIMEZONE" ]; then
     log "保留现有环境文件：$CONFIG_DIR/env"
   else
     if [ ! -f "$CONFIG_DIR/env" ]; then
@@ -659,16 +677,29 @@ EOF
       cp -p "$CONFIG_DIR/env" "$ENV_BACKUP"
     fi
     env_tmp="$(mktemp "$CONFIG_DIR/.env.XXXXXX")"
-    : >"$env_tmp"
     local original_env="$CONFIG_DIR/env"
-    CONFIG_DIR_ENV_TARGET="$env_tmp"
-    write_env_line "THREEX_ABUSE_GUARD_TOKEN" "$TOKEN"
-    write_env_line "THREEX_ABUSE_GUARD_USERNAME" "$USERNAME"
-    write_env_line "THREEX_ABUSE_GUARD_PASSWORD" "$PASSWORD"
-    write_env_line "THREEX_ABUSE_GUARD_2FA_CODE" "$TWO_FACTOR_CODE"
-    write_env_line "THREEX_ABUSE_GUARD_TELEGRAM_BOT_TOKEN" "$TELEGRAM_BOT_TOKEN"
-    write_env_line "THREEX_ABUSE_GUARD_TELEGRAM_CHAT_ID" "$TELEGRAM_CHAT_ID"
-    unset CONFIG_DIR_ENV_TARGET
+    local tz_line='^[[:space:]]*(export[[:space:]]+)?TZ[[:space:]]*='
+    if [ "$REPLACE_CONFIG" -eq 0 ] && [ -f "$original_env" ]; then
+      sed -E "/$tz_line/d" "$original_env" >"$env_tmp"
+    else
+      CONFIG_DIR_ENV_TARGET="$env_tmp"
+      write_env_line "THREEX_ABUSE_GUARD_TOKEN" "$TOKEN"
+      write_env_line "THREEX_ABUSE_GUARD_USERNAME" "$USERNAME"
+      write_env_line "THREEX_ABUSE_GUARD_PASSWORD" "$PASSWORD"
+      write_env_line "THREEX_ABUSE_GUARD_2FA_CODE" "$TWO_FACTOR_CODE"
+      write_env_line "THREEX_ABUSE_GUARD_TELEGRAM_BOT_TOKEN" "$TELEGRAM_BOT_TOKEN"
+      write_env_line "THREEX_ABUSE_GUARD_TELEGRAM_CHAT_ID" "$TELEGRAM_CHAT_ID"
+      unset CONFIG_DIR_ENV_TARGET
+      if [ -z "$LOG_TIMEZONE" ] && [ -f "$original_env" ]; then
+        sed -En "/$tz_line/p" "$original_env" >>"$env_tmp"
+      fi
+    fi
+    if [ -n "$LOG_TIMEZONE" ] && [ "$LOG_TIMEZONE" != system ]; then
+      if [ -s "$env_tmp" ] && [ -n "$(tail -c 1 "$env_tmp")" ]; then
+        printf '\n' >>"$env_tmp"
+      fi
+      printf 'TZ=%s\n' "$LOG_TIMEZONE" >>"$env_tmp"
+    fi
     chmod 600 "$env_tmp"
     mv -f "$env_tmp" "$original_env"
     log "已写入环境文件：$CONFIG_DIR/env"
@@ -690,6 +721,7 @@ set -Eeuo pipefail
 CONFIG_DIR="\${THREEX_ABUSE_GUARD_CONFIG_DIR:-$CONFIG_DIR}"
 ENV_FILE="\${THREEX_ABUSE_GUARD_ENV_FILE:-\$CONFIG_DIR/env}"
 
+unset TZ
 if [ -f "\$ENV_FILE" ]; then
   set -a
   . "\$ENV_FILE"
@@ -713,6 +745,7 @@ install_service_files() {
   "$INSTALL_DIR/3x-abuse-guard" install --binary "$INSTALL_DIR/3x-abuse-guard"
   "$INSTALL_DIR/3x-abuse-guard" status --config "$CONFIG_DIR/config.yaml" >/dev/null
   install_cli_wrapper
+  SERVICE_TOUCHED=1
   systemctl daemon-reload
 }
 
@@ -779,7 +812,7 @@ rollback_install() {
   [ "$ENV_CREATED" -eq 0 ] || rm -f "$CONFIG_DIR/env"
   [ "$SERVICE_CREATED" -eq 0 ] || rm -f /etc/systemd/system/3x-abuse-guard.service
   [ "$WRAPPER_CREATED" -eq 0 ] || rm -f "$INSTALL_DIR/3x-abuse-guardctl"
-  if has_cmd systemctl; then
+  if [ "$SERVICE_TOUCHED" -eq 1 ] && has_cmd systemctl; then
     systemctl daemon-reload || true
     if [ "$SERVICE_WAS_ENABLED" -eq 1 ]; then
       systemctl enable 3x-abuse-guard || true
@@ -829,6 +862,7 @@ print_next_steps() {
 2. 运行检查：
      3x-abuse-guardctl doctor
 
+   请先产生正常流量，核对 access log 的时间与时区。默认跟随主机，若 Xray 使用其他时区，请用 --log-timezone 指定日志时区。
    若要对主机 IP 实施防火墙处罚，请先在 $CONFIG_DIR/config.yaml 的 firewall.trusted_inbounds 中主动配置可信入站。默认空列表不会启用此类处罚。使用 PROXY 协议（包括 finalmask.tcp 掩码）的入站不能作为可信来源。
 
 3. 查看运行状态：

@@ -96,11 +96,11 @@ curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scr
 | `/usr/local/bin/3x-abuse-guard` | 主程序 |
 | `/usr/local/bin/3x-abuse-guardctl` | 自动加载环境变量的辅助命令 |
 | `/etc/3x-abuse-guard/config.yaml` | 守护进程配置 |
-| `/etc/3x-abuse-guard/env` | Token、密码和通知密钥 |
+| `/etc/3x-abuse-guard/env` | Token、密码、通知密钥和可选的日志时区 `TZ` |
 | `/var/lib/3x-abuse-guard/state.db` | 事件和封禁状态 |
 | `/etc/systemd/system/3x-abuse-guard.service` | systemd 服务 |
 
-重复运行安装脚本时会保留已有的 `config.yaml` 和 `env`，并在替换二进制后显式重启已运行服务。只有确认要用新的命令行参数替换现有策略和凭据时，才使用 `--replace-config`；替换或启动失败时脚本会恢复安装前文件。
+重复运行安装脚本时，默认保留已有的 `config.yaml` 和 `env`，升级后重启已运行的服务。只改日志时区可单独传 `--log-timezone`。只有确认要替换现有策略和凭据时才使用 `--replace-config`。替换或启动失败时脚本会恢复安装前文件。
 
 安装器固定使用 `/etc/3x-abuse-guard`，会提前拒绝非默认 `CONFIG_DIR`。源码构建缺少合适的 Go 时，在临时目录下载并按官方 SHA-256 校验，保留系统 Go。启动后间隔 3 秒核对服务状态、PID 和重启计数，失败时连同辅助命令一起回滚。状态库、已生效规则和面板账号需单独核对。升级前先备份，见[升级与恢复](docs/systemd.md#upgrade-and-rollback)。
 
@@ -111,6 +111,30 @@ Release 二进制必须通过发布页的 `checksums.txt` 校验；缺少校验�
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scripts/install.sh | bash -s -- --help
 ```
+
+### 安装和升级时核对日志时区
+
+Xray access log 的时间戳不含时区。**以实际写日志的 Xray 进程为准**，尤其要核对容器和宿主机是否使用同一时区。Xray 写北京时间而 Guard 按 UTC 解析时，记录会被视为超前 8 小时，服务即使在运行也不会为这些记录计分。反过来，日志会显得过旧。Telegram 日报仍按北京时间汇总。
+
+| 场景 | 安装参数及效果 |
+| --- | --- |
+| 新安装，Xray 与宿主机时区相同 | 省略参数，跟随主机 `/etc/localtime`。安装终端的 `TZ` 不会写入配置 |
+| 普通升级或 `--replace-config` | 省略参数会保留已有 `TZ`，包括有意设置的 `UTC` |
+| Xray 单独使用某个时区 | 指定 `--log-timezone Asia/Shanghai`、`--log-timezone UTC` 或本机 tzdata 中的实际时区名 |
+| 旧 `TZ` 已失效，希望重新跟随主机 | 指定 `--log-timezone system` 删除覆盖值。不要写空的 `TZ=` |
+
+例如，确认 Xray 和主机时区一致后，用下面的命令升级并清除旧的时区覆盖。无需重新输入 Token，也无需 `--replace-config`。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scripts/install.sh | sudo bash -s -- --log-timezone system
+sudo 3x-abuse-guardctl doctor
+```
+
+只需手动调整现有部署时，在 `/etc/3x-abuse-guard/env` 中保留一行如 `TZ=Asia/Shanghai`，或删除整行以跟随主机。不要使用 `export`、重复定义或将注释放在值后面。执行 `sudo systemctl restart 3x-abuse-guard`，产生正常访问后再运行 `sudo 3x-abuse-guardctl doctor`。无需重启 3x-ui 或 Xray。
+
+新版主程序的 `install` 和 `doctor` 会对照最近 5 分钟内写入的日志末行和文件修改时间。若相差约 15 分钟的非零整数倍（允许 1 分钟偏差，最多 26 小时），安装会停止。请核对时区、系统时钟和日志投递延迟，不会自动猜测或改写时区。一键脚本会回滚文件，预检失败不会重启原服务。固定安装旧版二进制时没有这项预检。
+
+缺日志、文件过旧、末行不完整或证据不足时，安装提示 `unverified`。产生新流量后检查 `doctor` 的 `access log` 时区和 `recent access log` 逐入站样本。运行中遇到超出计分窗口的记录，Guard 每个维护周期最多记录一次 `outside policy window` 提示。修正时区后不会补处理旧日志。
 
 ## 配置 3x-ui/Xray
 
@@ -454,7 +478,7 @@ sudo 3x-abuse-guardctl test-event --email test --ip 198.51.100.10 --tag TORRENT
 
 仅在 Telegram 的 Token 和 Chat ID 均配置后收集日报。日报包含账号、来源及访问目标，请限制接收范围。每天北京时间 00:00 发送前一天的代理请求统计，按 client email 分组，缺少 email 时按来源 IP 分组。日报汇总 `TORRENT`、`blocked`、`CN_BLOCKED`、`shared-direct`、`direct` 和其他出站的命中数，并展示各客户端的活跃时间、来源 IP、请求目标、入站、协议和事件类型。请求数按已解析的 Xray access log 计算，表示路由记录，无法确认出站是否成功建立连接，也无法单独统计 Freedom `finalRules` 拦截。日报不包含流量字节数。
 
-日常统计按最新日志日期保留当天及之前 3 天。发送失败的日报单独保留，最多 7 个日期。超限会丢弃最早的失败日期并打印告警。每日最多单列 512 个主体，每个主体的每类统计最多单列 128 个值，超出的内容合并为“其他”，总请求数保留。发送失败后 15 分钟内重试，不阻塞后续日期，已确认的分片不会重发。响应丢失时仍可能重复。日报和重试进度仅存在内存，重启会丢失。守护进程也从 access log 文件末尾开始跟踪，不补处理停机期间的历史日志。日报固定使用北京时间。无时区的 Xray 时间戳按 Guard 进程时区解析。如日志使用 UTC 且主机为其他时区，在 `/etc/3x-abuse-guard/env` 中设置 `TZ=UTC`，重启 Guard 后使用 `3x-abuse-guardctl doctor` 检查。时区不一致可能让实时流量落在计分窗口外。
+日常统计按最新日志日期保留当天及之前 3 天。发送失败的日报单独保留，最多 7 个日期。超限会丢弃最早的失败日期并打印告警。每日最多单列 512 个主体，每个主体的每类统计最多单列 128 个值，超出的内容合并为“其他”，总请求数保留。发送失败后 15 分钟内重试，不阻塞后续日期，已确认的分片不会重发。响应丢失时仍可能重复。日报和重试进度仅存在内存，重启会丢失。守护进程也从 access log 文件末尾开始跟踪，不补处理停机期间的历史日志。请在[安装和升级时核对日志时区](#安装和升级时核对日志时区)。
 
 ## 处置失败与状态恢复
 
@@ -477,7 +501,7 @@ sudo 3x-abuse-guardctl test-event --email test --ip 198.51.100.10 --tag TORRENT
 
 ## 常用命令
 
-`3x-abuse-guardctl` 会先加载 `/etc/3x-abuse-guard/env`，日常运维优先使用它。
+一键脚本安装的 `3x-abuse-guardctl` 会清除调用终端的 `TZ`，再加载 `/etc/3x-abuse-guard/env`，日常运维优先使用它。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -538,9 +562,12 @@ go build -o 3x-abuse-guard ./cmd/3x-abuse-guard
 sudo install -m 0755 3x-abuse-guard /usr/local/bin/3x-abuse-guard
 sudo 3x-abuse-guard install
 sudo nano /etc/3x-abuse-guard/env
+sudo 3x-abuse-guard install
 sudo systemctl daemon-reload
 sudo systemctl enable --now 3x-abuse-guard
 ```
+
+首次执行 `install` 创建文件，编辑凭据及可选 `TZ` 后再次执行可复核最终配置。如果首次检查报告时差，请先修正 `env` 再重试。手动升级已运行的服务时，在 `daemon-reload` 后执行 `sudo systemctl restart 3x-abuse-guard`。手动安装不生成 `3x-abuse-guardctl`，见 [systemd 部署说明](docs/systemd.md)。
 
 ## 开发
 
@@ -559,7 +586,7 @@ go test ./internal/detector -run '^$' -bench BenchmarkDefaultSingleAccountSamePo
 
 GitHub Actions 会在干净环境执行 `go test ./...`。依赖变化后应运行 `go mod tidy`，并同时提交 `go.mod` 和 `go.sum`。
 
-CI 同时执行竞态检测、`go vet ./...`、安装脚本与回滚测试、专用 Linux 网络命名空间中的防火墙集成测试，以及 `git diff --check`。
+CI 同时执行竞态检测、`go vet ./...`、安装脚本与回滚测试、临时 systemd 服务的时区覆盖测试、专用 Linux 网络命名空间中的防火墙集成测试，以及 `git diff --check`。
 
 ## 许可证
 

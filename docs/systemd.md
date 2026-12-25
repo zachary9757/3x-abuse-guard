@@ -50,11 +50,36 @@ normal client traffic and review each inbound's log samples. The new default
 `firewall.trusted_inbounds: []` disables new IP blocks. The `noop` backend on
 its own still allows panel actions.
 
-Start the service with the following commands.
+### Match the Xray log clock
+
+Xray timestamps have no offset. The unit uses `/etc/localtime` unless the
+Guard environment file sets `TZ`. Set a single literal assignment such as
+`TZ=Asia/Shanghai` or `TZ=UTC` only if that is the writer's actual zone.
+Check the container separately. Remove the line for host time. An empty
+`TZ=` selects UTC in Go and is rejected during installation.
+
+The shell installer accepts `--log-timezone Asia/Shanghai`, `--log-timezone UTC`
+or another installed zone name. Use `--log-timezone system` to remove the
+override. These options work on an existing installation without replacing
+credentials. Omitting the option preserves an existing TZ even with
+`--replace-config`.
+
+For a manual install, rerun the binary's `install` after editing the file to
+check the configured zone against a fresh access log before starting.
 
 ```bash
+sudo 3x-abuse-guard install
 sudo systemctl daemon-reload
 sudo systemctl enable --now 3x-abuse-guard
+```
+
+If already running, use `sudo systemctl restart 3x-abuse-guard` to apply changes.
+Only the shell installer creates `3x-abuse-guardctl`. With a manual install,
+run the binary in the same environment as the unit. For example, use this
+command with a trusted root-owned, shell-compatible environment file.
+
+```bash
+sudo bash -c 'unset TZ; set -a; . /etc/3x-abuse-guard/env; exec /usr/local/bin/3x-abuse-guard doctor'
 ```
 
 When upgrading with `scripts/install.sh`, existing configuration and credentials are preserved by default. The script restarts an already-running service so the new binary actually becomes active. Use `--replace-config` only when intentionally replacing the existing files; the script restores the previous files if installation or startup fails.
@@ -62,8 +87,8 @@ When upgrading with `scripts/install.sh`, existing configuration and credentials
 ### Upgrade and rollback
 
 Before stopping Guard, check the timestamp on a fresh access log record
-against the service time zone. For UTC records, set `TZ=UTC` in the Guard
-environment file if needed. The retired installer keys `panel.restart_xray`
+against the service time zone. An [unverified clock](troubleshooting.md#doctor-reports-incomplete-log-evidence)
+needs a follow-up check after traffic resumes. The retired installer keys `panel.restart_xray`
 and `logging.dir` are accepted without effect. Other unknown keys stop the
 upgrade.
 

@@ -605,6 +605,46 @@ func TestDoctorRejectsDirectoryAccessLog(t *testing.T) {
 	}
 }
 
+func TestDoctorLogClockBeforePanelAuth(t *testing.T) {
+	cfg := config.Default()
+	cfg.Panel.AuthMode = "token"
+	t.Setenv(cfg.Panel.TokenEnv, "")
+	cfg.Xray.AccessLog = filepath.Join(t.TempDir(), "access.log")
+	now := time.Now()
+	record := func(shift time.Duration) string {
+		return now.Add(shift).Format("2006/01/02 15:04:05.000000") + " from 192.0.2.1:1234 accepted tcp:example.com:443 [in >> blocked] email: private\n"
+	}
+	for _, tc := range []struct {
+		name, body string
+		mtime      time.Time
+		ok         bool
+		want       string
+	}{
+		{"fresh", record(0), now, true, "matches latest"},
+		{"only last record", record(8*time.Hour) + record(0), now, true, "matches latest"},
+		{"ahead", record(0) + record(8*time.Hour), now, false, "8h0m0s"},
+		{"behind", record(-8 * time.Hour), now, false, "-8h0m0s"},
+		{"stale file", record(7 * time.Hour), now.Add(-time.Hour), true, "unverified"},
+		{"empty", "", now, true, "unverified"},
+		{"partial", record(8*time.Hour) + "private", now, true, "unverified"},
+		{"unparsed", "private\n", now, true, "unverified"},
+		{"delivery delay", record(-3 * time.Minute), now, true, "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(cfg.Xray.AccessLog, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(cfg.Xray.AccessLog, tc.mtime, tc.mtime); err != nil {
+				t.Fatal(err)
+			}
+			check := findCheck(t, Doctor(context.Background(), cfg), "access log")
+			if check.OK != tc.ok || !strings.Contains(check.Message, tc.want) || !strings.Contains(check.Message, "TZ=") || strings.Contains(check.Message, "private") {
+				t.Fatalf("check = %+v", check)
+			}
+		})
+	}
+}
+
 func TestInspectXrayConfigRejectsMaskedLogAndMetadataOnly(t *testing.T) {
 	x := compatibilityConfig()
 	x["log"].(map[string]any)["maskAddress"] = "half"

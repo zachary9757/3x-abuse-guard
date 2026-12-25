@@ -18,6 +18,23 @@ jobs:
       - run: go vet ./...
       - run: bash -n scripts/install.sh && bash -n scripts/install_test.sh
       - run: bash scripts/install_test.sh
+      - name: Check installed time zone with systemd
+        run: |
+          root="$(mktemp -d)"
+          go build -o "$root/guard" ./cmd/3x-abuse-guard
+          TZ=UTC "$root/guard" install --prefix "$root" --binary "$root/guard"
+          unit="$root/etc/systemd/system/3x-abuse-guard.service"
+          envfile="$root/etc/3x-abuse-guard/env"
+          for zone in :/etc/localtime Asia/Shanghai UTC; do
+            if [ "$zone" != :/etc/localtime ]; then
+              printf "TZ='%s'\n" "$zone" >"$envfile"
+            fi
+            actual="$(sudo systemd-run --quiet --pipe --wait --collect \
+              -p "$(grep '^Environment=TZ=' "$unit")" \
+              -p "$(sed -n "s|^EnvironmentFile=-/|EnvironmentFile=-$root/|p" "$unit")" \
+              /usr/bin/printenv TZ)"
+            test "$actual" = "$zone"
+          done
       - run: git diff --check
       - name: Check firewall backends in a private network namespace
         run: |
