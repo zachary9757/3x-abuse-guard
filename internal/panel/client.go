@@ -72,9 +72,20 @@ type Inbound struct {
 	Settings json.RawMessage `json:"settings"`
 }
 
+// These outcomes confirm a master write but not its downstream application.
+// Retrying the write cannot verify convergence on the affected nodes.
+var (
+	ErrNodeApplyPending = errors.New("node_apply_pending")
+	ErrNodeApplyFailed  = errors.New("node_apply_failed")
+)
+
 type bulkSetEnableResult struct {
-	Changed int                   `json:"changed"`
-	Skipped []bulkSetEnableReport `json:"skipped"`
+	Changed     int                   `json:"changed"`
+	Skipped     []bulkSetEnableReport `json:"skipped"`
+	NodePending bool                  `json:"nodePending"`
+	NodeResults []struct {
+		Status string `json:"status"`
+	} `json:"nodeResults"`
 }
 
 type bulkSetEnableReport struct {
@@ -230,6 +241,18 @@ func (c *Client) DisableClient(ctx context.Context, email string) error {
 		}
 		if result.Changed != 1 {
 			return fmt.Errorf("client %q was not disabled: panel changed %d clients, want 1", email, result.Changed)
+		}
+		for _, node := range result.NodeResults {
+			switch node.Status {
+			case "applied":
+			case "failed":
+				return ErrNodeApplyFailed
+			default:
+				result.NodePending = true
+			}
+		}
+		if result.NodePending {
+			return ErrNodeApplyPending
 		}
 		return nil
 	}

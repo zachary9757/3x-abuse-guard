@@ -5,11 +5,16 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/zachary9757/3x-abuse-guard/internal/logwatch"
 	"github.com/zachary9757/3x-abuse-guard/internal/notify"
+	"github.com/zachary9757/3x-abuse-guard/internal/panel"
 	"github.com/zachary9757/3x-abuse-guard/internal/state"
 )
 
@@ -70,7 +75,7 @@ func TestDisableQueueTimeoutReadsBackBeforeRetry(t *testing.T) {
 	}
 }
 
-func disableFixture(t *testing.T, path string, f *disableFake) *DisableQueue {
+func disableFixture(t *testing.T, path string, f disablePanel) *DisableQueue {
 	t.Helper()
 	s, err := state.Open(path)
 	if err != nil {
@@ -238,5 +243,87 @@ func TestDisableQueueStopsWhenPolicyChangesAndExpires(t *testing.T) {
 	items, _ = q.Status()
 	if items[1].Status != "expired" || f.reads != 0 {
 		t.Fatalf("expired: %+v", items)
+	}
+}
+
+func TestDisableQueueNodeApplyReport(t *testing.T) {
+	for _, tc := range []struct {
+		name, result, status, category, message string
+	}{
+		{"applied", `"changed":1,"nodeResults":[{"nodeId":3,"status":"applied"}]`, "succeeded", "", "面板已接受"},
+		{"summary", `"changed":1,"nodePending":true`, "succeeded", "node_apply_pending", "等待"},
+		{"pending", `"changed":1,"nodeResults":[{"nodeId":3,"status":"pending","reason":"secret"}]`, "succeeded", "node_apply_pending", "等待"},
+		{"failed", `"changed":1,"nodePending":true,"nodeResults":[{"nodeId":2,"status":"pending"},{"nodeId":3,"status":"failed","reason":"secret"}]`, "succeeded", "node_apply_failed", "节点应用失败"},
+		{"unknown", `"changed":1,"nodeResults":[{"status":"secret"}]`, "succeeded", "node_apply_pending", "等待"},
+		{"skipped", `"changed":1,"skipped":[{"email":"alice","reason":"secret"}],"nodePending":true`, "pending", "panel_write_failed", ""},
+		{"unchanged", `"changed":0,"nodePending":true`, "pending", "panel_write_failed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/panel/api/clients/get/alice":
+					w.Write([]byte(`{"success":true,"obj":{"client":{"enable":true}}}`))
+				case "/panel/api/clients/bulkDisable":
+					writes++
+					w.Write([]byte(`{"success":true,"obj":{` + tc.result + `}}`))
+				default:
+					t.Errorf("unexpected API %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			client, err := panel.New(server.URL, "token", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "state.db")
+			var sent []notify.Event
+			deliver := func(e notify.Event, _ func(error)) { sent = append(sent, e) }
+			passes := 1
+			if tc.status == "succeeded" {
+				passes++ // Reopen the store and test deduplication.
+			}
+			for i := 0; i < passes; i++ {
+				q := disableFixture(t, path, client)
+				if err := q.Enqueue(notify.Event{Email: "alice"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := q.processDue(context.Background(), deliver); err != nil {
+					t.Fatal(err)
+				}
+				items, err := q.Status()
+				if err != nil || len(items) != 1 || items[0].Status != tc.status || items[0].Failure != tc.category || items[0].Attempts != 1 {
+					t.Fatalf("unexpected queue state: %+v err=%v", items, err)
+				}
+			}
+			if writes != 1 {
+				t.Fatalf("writes=%d", writes)
+			}
+			if tc.message == "" && len(sent) != 0 || tc.message != "" && (len(sent) != 1 || sent[0].Action != "client_disabled" || !strings.Contains(sent[0].Reason, tc.message) || strings.Contains(sent[0].Reason, "secret")) {
+				t.Fatalf("unexpected notification: %+v", sent)
+			}
+		})
+	}
+}
+
+func TestSynchronousNodeApplyWarningDoesNotRepeatWrite(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	client := &disableFake{writeErr: panel.ErrNodeApplyFailed}
+	n := &recordingNotifier{}
+	e := NewEngine(Config{Window: time.Hour, NoopFirewall: true, Profiles: map[string]Profile{"default": {Name: "default", DisableClientScore: 100}}}, store, nil, client, n, nil)
+	ev := logwatch.Event{Time: time.Now(), Kind: logwatch.KindTorrent, Email: "alice", Outbound: "TORRENT"}
+	for i := 0; i < 2; i++ {
+		if err := e.Handle(context.Background(), ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Time = ev.Time.Add(time.Second)
+	}
+	if client.writes != 1 || len(n.events) != 1 || !strings.Contains(n.events[0].Reason, "节点应用失败") {
+		t.Fatalf("writes=%d events=%+v", client.writes, n.events)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/zachary9757/3x-abuse-guard/internal/notify"
+	"github.com/zachary9757/3x-abuse-guard/internal/panel"
 	"github.com/zachary9757/3x-abuse-guard/internal/state"
 )
 
@@ -163,6 +164,10 @@ func (q *DisableQueue) attempt(ctx context.Context, rec state.DisableRecord, del
 	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = q.client.DisableClient(writeCtx, rec.Event.Email)
 	cancel()
+	if warning := nodeApplyWarning(err); warning != "" {
+		q.logger.Printf("panel accepted disable, %s", warning)
+		return q.finish(rec, "succeeded", warning, deliver)
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -170,6 +175,26 @@ func (q *DisableQueue) attempt(ctx context.Context, rec state.DisableRecord, del
 		return q.retry(rec, "panel_write_failed", deliver)
 	}
 	return q.finish(rec, "succeeded", "", deliver)
+}
+
+func nodeApplyWarning(err error) string {
+	switch {
+	case errors.Is(err, panel.ErrNodeApplyFailed):
+		return panel.ErrNodeApplyFailed.Error()
+	case errors.Is(err, panel.ErrNodeApplyPending):
+		return panel.ErrNodeApplyPending.Error()
+	}
+	return ""
+}
+
+func nodeApplyReason(warning, fallback string) string {
+	switch warning {
+	case panel.ErrNodeApplyFailed.Error():
+		return "面板已接受禁用请求，部分节点应用失败，请核查节点同步和现有会话"
+	case panel.ErrNodeApplyPending.Error():
+		return "面板已接受禁用请求，仍在等待节点确认，请核查节点同步和现有会话"
+	}
+	return fallback
 }
 
 func (q *DisableQueue) retry(rec state.DisableRecord, category string, deliver notify.Delivery) error {
@@ -198,7 +223,7 @@ func (q *DisableQueue) finish(rec state.DisableRecord, status, failure string, d
 		event := rec.Event
 		event.Action = "client_disabled"
 		event.Timestamp = time.Now()
-		event.Reason = "面板已接受禁用请求或账号已停用。节点状态与现有会话仍需核验"
+		event.Reason = nodeApplyReason(failure, "面板已接受禁用请求或账号已停用。节点状态与现有会话仍需核验")
 		deliver(event, func(error) { q.logger.Print("disable notification delivery failed") })
 	} else if status == "failed" || status == "expired" {
 		event := rec.Event

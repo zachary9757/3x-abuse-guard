@@ -133,18 +133,13 @@ func inspectNativeTUIC(inbounds []panel.Inbound, xrayConfig map[string]any) Chec
 		settings, _ := relay["settings"].(map[string]any)
 		listen := strings.Trim(stringValue(relay["listen"]), "[]")
 		identified := false
-		accounts := list(settings["accounts"])
-		if len(accounts) > 0 {
-			identified = true
-			for _, raw := range accounts {
-				account, ok := raw.(map[string]any)
-				user, userOK := account["user"].(string)
-				if !ok || !userOK || strings.TrimSpace(user) == "" {
-					identified = false
-				}
-			}
+		switch strings.ToLower(stringValue(relay["protocol"])) {
+		case "trojan":
+			identified = relayAccountsValid(list(settings["clients"]), "email", "password")
+		case "socks":
+			identified = strings.EqualFold(stringValue(settings["auth"]), "password") && relayAccountsValid(list(settings["accounts"]), "user")
 		}
-		if !strings.EqualFold(stringValue(relay["protocol"]), "socks") || (listen != "127.0.0.1" && listen != "::1") || !strings.EqualFold(stringValue(settings["auth"]), "password") || !identified {
+		if (listen != "127.0.0.1" && listen != "::1") || !identified {
 			unsupported = append(unsupported, inbound.Tag)
 		}
 	}
@@ -152,9 +147,39 @@ func inspectNativeTUIC(inbounds []panel.Inbound, xrayConfig map[string]any) Chec
 		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v have no matching generated Xray relay", missing)}
 	}
 	if len(unsupported) > 0 {
-		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v require a password-authenticated loopback SOCKS relay with nonempty account users; Xray access logs cannot reliably attribute abuse to a client", unsupported)}
+		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v require a loopback Trojan relay with email and password for each client or an authenticated SOCKS relay with account users; Xray access logs cannot reliably attribute abuse to a client", unsupported)}
 	}
 	return Check{"native TUIC attribution", true, "local native TUIC relay structure is compatible; client email in access logs requires a recent sample"}
+}
+
+func relayAccountsValid(accounts []any, fields ...string) bool {
+	for _, raw := range accounts {
+		account, _ := raw.(map[string]any)
+		for _, field := range fields {
+			value, _ := account[field].(string)
+			if strings.TrimSpace(value) == "" {
+				return false
+			}
+		}
+	}
+	return len(accounts) > 0
+}
+
+func amneziaWGKernelMode(inbound panel.Inbound) (kernel, valid bool) {
+	var settings struct {
+		Server *struct {
+			KernelMode bool `json:"kernelMode"`
+		} `json:"server"`
+	}
+	raw := inbound.Settings
+	var encoded string
+	if err := json.Unmarshal(raw, &encoded); err == nil {
+		raw = []byte(encoded)
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil || settings.Server == nil {
+		return false, false
+	}
+	return settings.Server.KernelMode, true
 }
 
 func inspectKernelAmneziaWG(inbounds []panel.Inbound) Check {
@@ -163,21 +188,12 @@ func inspectKernelAmneziaWG(inbounds []panel.Inbound) Check {
 		if !inbound.Enable || inbound.NodeID != nil || !strings.EqualFold(inbound.Protocol, "amneziawg") {
 			continue
 		}
-		var settings struct {
-			Server *struct {
-				KernelMode bool `json:"kernelMode"`
-			} `json:"server"`
-		}
-		raw := inbound.Settings
-		var encoded string
-		if err := json.Unmarshal(raw, &encoded); err == nil {
-			raw = []byte(encoded)
-		}
-		if err := json.Unmarshal(raw, &settings); err != nil || settings.Server == nil {
+		kernel, valid := amneziaWGKernelMode(inbound)
+		if !valid {
 			invalid = append(invalid, inbound.Tag)
 			continue
 		}
-		if settings.Server.KernelMode {
+		if kernel {
 			unsupported = append(unsupported, inbound.Tag)
 		}
 	}
@@ -198,19 +214,35 @@ func inspectRecentAccessLog(cfg config.Config, inbounds []panel.Inbound, generat
 	local := map[string]*sample{}
 	for _, inbound := range inbounds {
 		if inbound.Enable && inbound.NodeID == nil {
+			if strings.EqualFold(inbound.Protocol, "amneziawg") {
+				if kernel, _ := amneziaWGKernelMode(inbound); kernel {
+					continue // Diagnosed separately, no Xray relay expected.
+				}
+			}
 			enabled[inbound.Tag] = true
 		}
 	}
 	for _, raw := range list(generated["inbounds"]) {
 		m, ok := raw.(map[string]any)
-		if !ok || !isUserFacingInbound(m) {
+		if !ok {
 			continue
 		}
 		tag := stringValue(m["tag"])
 		if !enabled[tag] {
 			continue
 		}
-		local[tag] = &sample{}
+		delete(enabled, tag)
+		if isUserFacingInbound(m) {
+			local[tag] = &sample{}
+		}
+	}
+	if len(enabled) > 0 {
+		var missing []string
+		for tag := range enabled {
+			missing = append(missing, tag)
+		}
+		sort.Strings(missing)
+		return Check{"recent access log", false, fmt.Sprintf("enabled local inbounds %v missing from generated Xray configuration; verify node placement and relay settings", missing)}
 	}
 	if len(local) == 0 {
 		return Check{"recent access log", true, "no local enabled user inbounds to sample"}
@@ -301,7 +333,7 @@ func inspectXrayConfig(xrayConfig map[string]any, cfg config.Config) []Check {
 	routing, _ := xrayConfig["routing"].(map[string]any)
 	routingScript, _ := routing["script"].(string)
 	if routingScript != "" {
-		message := "routing.script is active; incompatible with 3x-ui 3.12 static rules and unverifiable on older/custom cores"
+		message := "routing.script is active; incompatible with 3x-ui static rules and unverifiable on older/custom cores"
 		checks = append(checks, Check{"routing " + cfg.Xray.TorrentTag, false, message})
 		checks = append(checks, Check{"routing " + cfg.Xray.BlockedTag, false, message})
 		checks = append(checks, Check{"routing AmneziaWG", false, message})
@@ -358,14 +390,14 @@ func hasFirstProtocolRoutingOutbound(cfg map[string]any, tag string, protocol st
 		if !ok {
 			continue
 		}
-		if isCatchAllRoutingRule(m) || isFullCoverageRoutingRule(m) {
+		if isFullCoverageRoutingRule(m) {
 			return false, fmt.Sprintf("full-coverage route precedes %s rule", protocol)
 		}
-		if !contains(m["protocol"], protocol) {
+		if !contains(routeValues(m["protocol"]), protocol) {
 			continue
 		}
-		for _, key := range []string{"inboundTag", "user", "domain", "ip", "port", "network", "source", "sourcePort", "attrs"} {
-			if hasValues(m[key]) {
+		for _, key := range routingMatchers(m) {
+			if key != "protocol" {
 				return false, fmt.Sprintf("first %s rule is constrained by %s; it cannot protect all clients", protocol, key)
 			}
 		}
@@ -384,37 +416,93 @@ func hasFirstProtocolRoutingOutbound(cfg map[string]any, tag string, protocol st
 	return false, fmt.Sprintf("requires protocol %s rule routed to %s", protocol, tag)
 }
 
+// The generated rules include master policies ahead of local ones. Only
+// compare exact destinations from earlier single-matcher rules. We cannot
+// infer overlaps between CIDRs, geodata sets or regular expressions.
 func hasHighRiskRoutingOutbound(cfg map[string]any, tag string) (bool, string) {
 	routing, _ := cfg["routing"].(map[string]any)
+	type destination struct{ key, value string }
+	type match struct {
+		number  int
+		blocked bool
+	}
+	first := make(map[destination]match)
+	rules := list(routing["rules"])
 	found := false
-	for index, rule := range list(routing["rules"]) {
+	catchAll := 0
+	for index, rule := range rules {
 		m, ok := rule.(map[string]any)
-		if !ok {
+		if !ok || (stringValue(m["outboundTag"]) == "" && stringValue(m["balancerTag"]) == "") {
 			continue
 		}
-		if (isCatchAllRoutingRule(m) || isFullCoverageRoutingRule(m)) && !found {
-			return false, fmt.Sprintf("catch-all route at rule %d precedes %s abuse rules", index+1, tag)
+		blocked := m["outboundTag"] == tag
+		if isFullCoverageRoutingRule(m) {
+			if !found {
+				return false, fmt.Sprintf("catch-all route at rule %d precedes %s abuse rules", index+1, tag)
+			}
+			if !blocked && catchAll == 0 {
+				catchAll = index + 1
+			}
+			continue
 		}
-		if m["outboundTag"] == tag && (hasValues(m["ip"]) || hasValues(m["port"]) || hasValues(m["domain"])) {
-			found = true
+		keys := routingMatchers(m)
+		for _, key := range keys {
+			if key != "ip" && key != "port" && key != "domain" && key != "domains" {
+				continue
+			}
+			for _, raw := range routeValues(m[key]) {
+				d := destination{key, stringValue(raw)}
+				if d.value == "" {
+					continue
+				}
+				if key == "domains" {
+					d.key = "domain"
+				}
+				prior := first[d]
+				if blocked {
+					if prior.number != 0 && !prior.blocked {
+						return false, fmt.Sprintf("rule %d shadows a %s match in %s rule %d; check master and local routing order", prior.number, d.key, tag, index+1)
+					}
+					if prior.number == 0 && catchAll != 0 {
+						return false, fmt.Sprintf("catch-all route at rule %d precedes %s rule %d", catchAll, tag, index+1)
+					}
+					found = true
+				}
+				if prior.number == 0 && len(keys) == 1 {
+					first[d] = match{index + 1, blocked}
+				}
+			}
 		}
 	}
 	if !found {
 		return false, "requires an ip, port, or domain block rule"
 	}
-	return true, "abuse routes precede any catch-all route"
+	return true, "found abuse routes without obvious earlier overrides"
 }
 
-func isCatchAllRoutingRule(rule map[string]any) bool {
-	if stringValue(rule["outboundTag"]) == "" {
-		return false
-	}
-	for _, matcher := range []string{"inboundTag", "user", "protocol", "domain", "ip", "port", "network", "source", "sourcePort", "attrs"} {
-		if hasValues(rule[matcher]) {
-			return false
+func routingMatchers(rule map[string]any) []string {
+	var keys []string
+	for _, key := range []string{"inboundTag", "user", "protocol", "domain", "domains", "ip", "port", "network", "source", "sourceIP", "sourcePort", "localIP", "localPort", "localOS", "vlessRoute", "attrs", "process"} {
+		if key == "domain" && rule["domains"] != nil {
+			continue // Xray gives the plural field precedence.
+		}
+		if hasValues(rule[key]) {
+			keys = append(keys, key)
 		}
 	}
-	return true
+	return keys
+}
+
+// Xray splits scalar lists on commas, but preserves array elements.
+func routeValues(value any) []any {
+	if parts, ok := value.([]any); ok {
+		return parts
+	}
+	var values []any
+	for _, v := range strings.Split(stringValue(value), ",") {
+		values = append(values, strings.TrimSpace(v))
+	}
+	return values
 }
 
 func containsOnly(value any, expected string) bool {
@@ -430,22 +518,26 @@ func containsOnly(value any, expected string) bool {
 }
 
 func isFullCoverageRoutingRule(rule map[string]any) bool {
-	if stringValue(rule["outboundTag"]) == "" {
+	if stringValue(rule["outboundTag"]) == "" && stringValue(rule["balancerTag"]) == "" {
 		return false
 	}
-	for _, key := range []string{"inboundTag", "user", "protocol", "domain", "ip", "source", "sourcePort", "attrs"} {
-		if hasValues(rule[key]) {
+	for _, key := range routingMatchers(rule) {
+		switch key {
+		case "port":
+			ports := routeValues(rule[key])
+			if !contains(ports, "0-65535") && !contains(ports, "1-65535") {
+				return false
+			}
+		case "network":
+			networks := routeValues(rule[key])
+			if !contains(networks, "tcp") || !contains(networks, "udp") {
+				return false
+			}
+		default:
 			return false
 		}
 	}
-	port := strings.ReplaceAll(strings.ToLower(stringValue(rule["port"])), " ", "")
-	allPorts := port == "0-65535" || port == "1-65535" || port == "0-65535,1-65535"
-	if !allPorts && hasValues(rule["port"]) {
-		return false
-	}
-	network := strings.ToLower(strings.ReplaceAll(stringValue(rule["network"]), " ", ""))
-	allNetworks := network == "" || network == "tcp,udp" || network == "udp,tcp"
-	return allNetworks && (allPorts || network != "")
+	return true
 }
 
 func hasSniffingOnUserInbounds(cfg map[string]any) (bool, string) {

@@ -1,7 +1,7 @@
-# 3x-ui 3.12.0 / Xray Setup
+# 3x-ui 3.13.0 / Xray Setup
 
-This guide is checked against the source of 3x-ui `v3.12.0`, which bundles
-Xray-core `v26.11.9`. Validate your deployed configuration with `doctor` and real access logs.
+This guide is checked against the source of 3x-ui `v3.13.0`, which bundles
+Xray-core `v26.12.22`. Validate your deployed configuration with `doctor` and real access logs.
 
 `3x-abuse-guard` depends on the Xray access log and two outbound tags:
 
@@ -25,9 +25,15 @@ proxies and CDNs out. Exempt known shared or administrative addresses using
 does not establish the source transport. Inspect a local panel on each node.
 A remote master cannot validate the topology of every node.
 
-## Important 3.12.0 Defaults
+The legacy `acceptProxyProtocol` option and any `proxy-protocol` layer in
+`streamSettings.finalmask.tcp` disqualify the source, even on a trusted tag.
+Xray can read the peer address from the header. Unknown or malformed TCP
+masks also suspend new IP blocks for that inbound. UDP-only masks do not
+affect TCP eligibility. Account actions still use the logged email.
 
-The following relevant 3x-ui defaults remain present in 3.12.0:
+## Important 3.13.0 Defaults
+
+The following relevant 3x-ui defaults remain present in 3.13.0:
 
 - Xray access logging set to `none`.
 - A `blocked` blackhole outbound.
@@ -78,7 +84,7 @@ Enable the Xray access log:
 3x-ui stores configured Xray log filenames in its log directory. The default is
 `/var/log/x-ui`; `XUI_LOG_FOLDER` can override it. If 3x-ui runs in a container,
 `xray.access_log` in `3x-abuse-guard` must use the host-visible mounted path.
-3x-ui 3.12.0 also sandboxes the x-ui systemd service. If `XUI_LOG_FOLDER` is
+3x-ui 3.13.0 also sandboxes the x-ui systemd service. If `XUI_LOG_FOLDER` is
 customized, verify that the generated x-ui drop-in includes that directory in
 `ReadWritePaths` and that the guard can read the host-visible log.
 Confirm the real path before starting the daemon:
@@ -117,10 +123,22 @@ The resulting configuration must contain both blackhole outbounds:
 
 ## Routing Rules
 
-Leave `routing.script` empty. 3x-ui 3.12.0 refuses a script beside its mandatory
+Leave `routing.script` empty. 3x-ui 3.13.0 refuses a script beside its mandatory
 API rule and drops incompatible legacy scripts from generated config. `doctor`
 retains the nonempty-script failure for older or custom deployments; it does
 not parse or execute arbitrary Lua.
+
+In 3.13.0 a node inserts shared rules from the master after the internal API
+rule and before its local rules. A missing outbound or balancer on that node
+can cause a shared rule to be skipped. Check the merged configuration on every
+node. A token with `node-admin` scope can deliver shared policies but does not
+grant Guard access to the generated configuration.
+
+`doctor` checks earlier catch-all routes including balancers and detects
+exact IP, domain or port entries taken by an earlier single-condition rule.
+It recognizes the `domains` alias and rejects BT rules restricted by local
+addresses, source addresses, ports, processes, operating systems or VLESS routes. Verify actual
+log tags for overlapping ranges, geodata, regexes and combined conditions.
 
 Keep 3x-ui's internal `api -> api` rule first. Replace the existing
 `bittorrent -> blocked` rule with the following rule, or insert this rule before
@@ -137,7 +155,7 @@ the existing one:
 Do not leave an earlier `bittorrent -> blocked` rule above it, because Xray uses
 the first matching routing rule.
 
-Place the high-risk rules after the internal API rule and before ordinary
+Place the high-risk rules after the dedicated BT rule and before ordinary
 direct/proxy rules:
 
 ```json
@@ -171,11 +189,11 @@ Enable sniffing on every user-facing inbound:
 }
 ```
 
-This sniffing schema remains valid with Xray-core `v26.11.9`. Xray recognizes
+This sniffing schema remains valid with Xray-core `v26.12.22`. Xray recognizes
 bittorrent separately from `destOverride`, so `bittorrent` does not need to be
 added to that list.
 
-MASQUE remains a user-facing protocol in 3x-ui 3.12.0 and is included in the same
+MASQUE remains a user-facing protocol in 3x-ui 3.13.0 and is included in the same
 sniffing check. Before relying on enforcement for MASQUE, verify a real,
 redacted access-log sample contains the expected source, inbound, outbound and
 client email.
@@ -185,7 +203,7 @@ Combine this project with 3x-ui traffic quotas and IP limits.
 
 ## Native AmneziaWG
 
-3x-ui 3.12.0 relays embedded AmneziaWG traffic through an internal loopback
+3x-ui 3.13.0 relays embedded AmneziaWG traffic through an internal loopback
 SOCKS5 inbound. Routing and sniffing can work while the access log omits
 email. This occurred with v26.11.9 for both embedded AmneziaWG and Native
 TUIC. The relay is exempt even without a configured bypass. Without email,
@@ -195,7 +213,7 @@ Authenticated loopback SOCKS/mixed relays are included in `doctor`'s sniffing
 check; anonymous internal proxies are excluded. An AmneziaWG-only deployment
 therefore does not need a separate VLESS/VMess inbound to pass this check.
 
-The 3.12.0 private-address finalRules on generated IPv6 exits do not
+The 3.13.0 private-address finalRules on generated IPv6 exits do not
 produce a risk tag. Per-client IPv6 egress can still bypass abuse routing.
 With IPv6 enabled, a valid
 external interface and a peer IPv6 AllowedIPs entry, 3x-ui prepends an
@@ -214,29 +232,38 @@ ignored; remote inbounds must be checked by running `doctor` on their actual nod
 
 ## Native TUIC
 
-3x-ui 3.12.0 relays native TUIC v5 traffic through an authenticated loopback
-SOCKS5 inbound, with client email as the account user. Matching access-log
-events can be scored and clients disabled by email. Verify a real, redacted
-log sample after upgrade; the source remains the relay's loopback address.
+3x-ui 3.13.0 forwards native TUIC traffic to a Trojan inbound with the
+same tag on loopback. Each entry in `settings.clients` needs a nonempty
+email and password. Guard also accepts the 3.12.0 SOCKS5 relay with
+`auth: password` and a username on every account. Both checks require
+a loopback listener and at least one account. Anonymous relays fail.
 
-`doctor` requires a matching local SOCKS relay, a loopback listener, password
-authentication and nonempty user identities on every account. Older `noauth`
-relays, missing accounts or missing relays fail. Keep loopback addresses in
-`firewall.bypass_ips`; blocking the relay would affect other clients too.
+Verify a recent access-log sample with the expected email for each local
+inbound. The generated config can contain credentials. Never publish it
+unredacted. Keep both loopback addresses in `firewall.bypass_ips`.
 
-## 3.12.0 Client And Node Changes
+## 3.13.0 Client And Node Changes
 
-After login, Guard fetches a new CSRF token with the authenticated cookie. TUIC client add/remove can be applied
-without restarting Xray. These changes do not alter the
-guard's `bulkDisable` request or response contract. Do not assume they guarantee
-that every disable avoids an Xray restart: keep the panel's restart setting
-explicit and verify the result after deployment.
+Upgrade the master and all nodes together. An inbound moved to a new node stays
+disabled until enabled there. Check the destination's access-log path, inbound
+tag, policy assignments and trusted sources. Run `doctor` after sending controlled
+traffic. It skips disabled and remote inbounds and flags enabled local inbounds
+missing from the generated config. Kernel AmneziaWG has a separate check.
 
-Upgrade the master and every node together. For a multi-node or multi-inbound
-client, verify the enabled state and effective flow after a test-client disable,
-and verify WireGuard/AmneziaWG peer fields on the inbound that owns them. The
-complete core crash reports capture Xray stdout/stderr; they do
-not replace the access log consumed by this guard.
+After login, Guard refreshes CSRF with the authenticated cookie. A successful
+`bulkDisable` requires one change and no skip for the target. Check the master
+and each affected node separately. `status=succeeded` refers to the master.
+A `failure` of `node_apply_pending` or `node_apply_failed` records a warning
+from that write. A failed node takes priority. Guard does not repeat the
+write to poll for convergence. Missing reports and a readback after timeout
+provide no downstream evidence. Check existing sessions and new connections.
+For multi-inbound clients, verify WireGuard and AmneziaWG peer fields on the
+owning inbound. Core crash reports cannot replace the Xray access log.
+
+XDRIVE and `xmc` require compatible upgrades on both ends. Clients consuming
+Trojan or Shadowsocks JSON subscriptions need Xray-core 25.10.15 or later.
+See the [upstream release notes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0)
+and [Guard verification](verification-v3.13.0.md).
 
 ## Apply And Verify
 
@@ -246,7 +273,7 @@ Save the Xray configuration and restart Xray from 3x-ui. Then run:
 sudo 3x-abuse-guardctl doctor
 ```
 
-On 3x-ui 3.12.0, the configured API token must have the `admin` scope. A
+On 3x-ui 3.13.0, the configured API token must have the `admin` scope. A
 `monitor`, `node-admin` or `node-sync` token cannot read the assembled Xray config used by
 this check.
 
@@ -261,7 +288,7 @@ The check must pass for:
 - `bittorrent -> TORRENT`;
 - no earlier `bittorrent` rule targeting `blocked` or another outbound;
 - no generated AmneziaWG IPv6 egress rule preceding abuse rules;
-- at least one IP or port rule routed to `blocked`;
+- at least one IP, port or domain rule routed to `blocked` and no detected override by an earlier rule.
 - sniffing on every user-facing inbound.
 
 The panel can refuse a conflicting new config while keeping the old core running.
@@ -270,10 +297,8 @@ reads `/panel/api/server/status` and fails for a non-running core, a reported
 `xray.errorMsg`, or an unavailable/missing status. A passing check is not proof
 of every rule's effective runtime behavior: verify actual access logs too.
 
-In 3.12.0, **Restart Xray After Client Disable** also applies to bulk disable calls
-from this guard. Enabling it can restart the entire core and interrupt other
-clients; disabling it can leave already-established sessions alive after their
-credentials are removed. Shadowsocks hot apply reduces disruption for supported
-client edits, but it does not remove this operational boundary. Choose this
-setting in 3x-ui. The guard does not expose a restart override and does not
-change the panel setting.
+Xray-core v26.12.22 terminates live connections when it removes the client
+or inbound. A panel response alone cannot confirm removal by every core.
+Older cores can leave sessions alive. Check **Restart Xray After Client
+Disable** in 3x-ui and test with a disposable client, as a full core restart
+can also interrupt other users. Guard leaves this setting unchanged.

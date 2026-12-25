@@ -822,14 +822,14 @@ print_next_steps() {
 安装完成。
 
 下一步：
-1. 确认 3x-ui 3.12.0 master 和所有节点版本一致，Token 使用 admin scope、routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG，并在各实际节点检查 Xray 运行状态、Native TUIC 的实际日志身份、access log、TORRENT/blocked 出站、routing 规则和 sniffing。
+1. 确认 3x-ui 3.13.0 master 和所有节点版本一致，Token 使用 admin scope、routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG，并在各实际节点检查 Xray 运行状态、Native TUIC 中继的日志 email、access log、TORRENT/blocked 出站、共享与本地路由顺序和 sniffing。
    查看配置片段：
      3x-abuse-guard print-xray-policy
 
 2. 运行检查：
      3x-abuse-guardctl doctor
 
-   若要对主机 IP 实施防火墙处罚，请先在 $CONFIG_DIR/config.yaml 的 firewall.trusted_inbounds 中主动配置可信入站。默认空列表不会启用此类处罚。
+   若要对主机 IP 实施防火墙处罚，请先在 $CONFIG_DIR/config.yaml 的 firewall.trusted_inbounds 中主动配置可信入站。默认空列表不会启用此类处罚。使用 PROXY 协议（包括 finalmask.tcp 掩码）的入站不能作为可信来源。
 
 3. 查看运行状态：
      systemctl status 3x-abuse-guard --no-pager

@@ -47,7 +47,7 @@ sudo 3x-abuse-guardctl doctor
 `panel.auth_mode: auto` only falls back to login when the Token variable is
 empty. It does not retry login when a configured Token is invalid or forbidden.
 
-In 3x-ui 3.12.0, login replaces the session. Guard fetches a fresh CSRF
+In 3x-ui 3.13.0, login replaces the session. Guard fetches a fresh CSRF
 token using the authenticated cookie. Keep the panel path and cookies intact
 through proxies. A read-only doctor check cannot establish write permissions.
 Use an isolated test account to verify a disable. `test-event` only delivers
@@ -68,9 +68,29 @@ explicit direct inbound approval, and a healthy panel runtime check. Set
 `sniffing.metadataOnly` to false. Put the dedicated BT rule and risk rules
 above full-range port or TCP/UDP fallback routes.
 
+After moving an inbound, verify that it was enabled at the destination
+and appears in that node's generated configuration with the expected tag.
+Recheck policy assignments and trusted sources on both hosts. Send a fresh
+request before sampling. The master cannot validate logs on a remote node.
+
+## A trusted tag fails the source IP check
+
+Inspect `acceptProxyProtocol` and every layer of `streamSettings.finalmask.tcp`.
+A `proxy-protocol` mask can change the apparent source. Unknown and malformed
+TCP masks also prevent IP actions. Keep proxied tags out of the trusted list.
+If the runtime reports an error while still running, resolve that first.
+
+## `doctor` reports a routing override
+
+Check the rule numbers in the node's generated routing order. Shared rules
+from the master run before local rules. For example, a shared rule sending
+`geoip:private` to `direct` can prevent a later `blocked` hit. Check that each
+shared rule has a matching outbound or balancer on the node. Fix the policy
+at its origin and verify actual log tags after it synchronizes.
+
 ## `doctor` reports `xray runtime` failure
 
-Check the Xray state and error shown by 3x-ui. In 3.12.0, `config refused` can
+Check the Xray state and error shown by 3x-ui. In 3.13.0, `config refused` can
 mean the new configuration has conflicting ports while the old core remains
 running. Resolve the reported conflict and reapply the configuration before
 rerunning `doctor`. A healthy generated config does not prove it was applied.
@@ -79,11 +99,11 @@ runtime check fails rather than assuming success.
 
 ## `doctor` reports `native TUIC attribution` failure
 
-The generated relay is missing or lacks a loopback SOCKS listener, password
-authentication, or nonempty user identities on every account. 3x-ui 3.12.0
-generates authenticated relays using client email; older versions use `noauth`.
-Upgrade and reapply the panel configuration, then verify a redacted access-log
-sample contains the expected email. Keep `127.0.0.1` and `::1` bypassed.
+For 3.13.0, check the same-tag Trojan listener on loopback and confirm
+that every relay client has both an email and a password. Do not paste
+the relay credentials into a support ticket. On older panels, check for
+a password-authenticated SOCKS relay with a username per account. Verify
+email in a fresh log sample separately. Keep `127.0.0.1` and `::1` bypassed.
 
 ## `doctor` reports `kernel AmneziaWG protection` failure
 
@@ -95,7 +115,7 @@ master check does not cover remote inbounds: run the check on their actual node.
 
 ## `doctor` reports `routing.script is active`
 
-3x-ui 3.12.0 refuses routing scripts beside its mandatory API rule and drops
+3x-ui 3.13.0 refuses routing scripts beside its mandatory API rule and drops
 incompatible legacy scripts from generated config. Older/custom deployments
 may still expose scripts that bypass static rules. The guard cannot prove that
 arbitrary Lua preserves abuse protections, so the check remains fail-closed.
@@ -162,7 +182,7 @@ Check:
 - 3x-ui API token is valid and has `admin` scope, or login auth username/password is valid.
 - Client exists in 3x-ui with the same email.
 
-For a multi-node deployment, keep the master and every node on 3x-ui 3.12.0.
+For a multi-node deployment, keep the master and every node on 3x-ui 3.13.0.
 After testing with a non-production client, verify its enabled state on the
 master and affected node, plus its effective flow and any WireGuard/AmneziaWG
 peer fields when the same client belongs to several inbounds. The guard reports
@@ -170,6 +190,13 @@ peer fields when the same client belongs to several inbounds. The guard reports
 panel reports `changed == 1`. The count can also include an already disabled
 account. Check the node and existing sessions separately. A readback showing
 `enable=false` avoids a duplicate write after a timeout.
+
+When the master accepts a disable, `3x-abuse-guardctl status` can show
+`status=succeeded` with `failure=node_apply_pending` or `failure=node_apply_failed`.
+Check the master-to-node connection, the affected client on each node and
+both new and existing sessions. A failure takes priority over pending results.
+The warning describes the original response and will not refresh automatically.
+Guard does not store raw node reasons or resubmit a confirmed master write.
 
 ## Port scan or connection-rate detector is too sensitive
 

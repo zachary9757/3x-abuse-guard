@@ -13,24 +13,26 @@ Xray access log
 
 ## 适用版本与边界
 
-当前代码已按 [3x-ui `v3.12.0`](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0) 及其内置 Xray-core `v26.11.9` 的源码和接口核对，并通过本项目单元测试；实际部署仍需执行下方健康检查：
+已按 [3x-ui `v3.13.0`](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0) 和内置 Xray-core `v26.12.22` 核对。升级 Guard 沿用现有配置和状态库。请在每台实际承载流量的节点执行健康检查。
 
 - 支持 Bearer Token 和面板账号密码登录。登录成功后在同一 Cookie 会话刷新 CSRF，旧版预取端点返回 404 时兼容无令牌登录。
 - 3x-ui 3.7.0 起的 Token 必须使用 `admin` scope。`monitor`、`node-sync` 和 `node-admin` 权限不足。
 - 禁用客户端优先使用 `/panel/api/clients/bulkDisable`，只有 HTTP 404 时回退旧接口。
 - 支持 Xray access log 中的 `>>`、`->` 和 `==>` 路由分隔符。
 - Embedded AmneziaWG 经本机 SOCKS5 relay 进入 Xray：带 email 的事件仍可计分和禁用客户端，但不会封禁回环来源 IP。Kernel AmneziaWG 绕过 Xray 日志和路由，不受本项目保护；`doctor` 会明确报错。
-- 3x-ui 3.12.0 的 Native TUIC 使用带客户端 email 的认证回环 SOCKS5 relay；`doctor` 检查 relay 的协议、监听地址、认证和账户身份，旧版无认证 relay 仍报错。
+- Native TUIC 改用带客户端 email 的本机 Trojan 中继。Guard 仍兼容旧版认证 SOCKS5 中继。两种方式都要检查近期日志中的 email。
 - `doctor` 会检查 Xray 运行状态和面板报告的配置错误，将带客户端认证的回环 relay 纳入 sniffing 检查，并识别 AmneziaWG 每客户端 IPv6 出口对后续防滥用规则的遮挡。
-- 3x-ui 3.12.0 会拒绝与内部 API 路由共存的 `routing.script`，并从生成配置中移除遗留的不兼容脚本；`doctor` 保留非空脚本的失败关闭检查，兼容旧版及非标准部署。
+- 3x-ui 3.13.0 会拒绝与内部 API 路由共存的 `routing.script`，并从生成配置中移除遗留的不兼容脚本；`doctor` 保留非空脚本的失败关闭检查，兼容旧版及非标准部署。
 
-本项目不会直接修改 `/etc/x-ui/x-ui.db`，也不会自动改写全局 Xray 配置。升级 3x-ui 或 Xray 后，应重新执行 `doctor` 并检查路由。详见 [Xray 设置](docs/3x-ui-xray.md)和[四批验证记录](docs/verification-v3.12.0.md)。
+本项目不会直接修改 `/etc/x-ui/x-ui.db`，也不会自动改写全局 Xray 配置。升级 3x-ui 或 Xray 后，应重新执行 `doctor` 并检查路由。详见 [Xray 设置](docs/3x-ui-xray.md)、[v3.13.0 核对与验证](docs/verification-v3.13.0.md)和[此前四批验证记录](docs/verification-v3.12.0.md)。
 
 ### 升级前先检查封禁范围
 
 **新旧配置均须显式声明 `firewall.trusted_inbounds` 才允许新增主机级 IP 封禁。** 默认为空，账号检测、通知和面板禁用按各自阈值继续。确认公网来源直连且能接受同源地址访问全机服务均受影响后，再填入真实的入站 tag，例如 `trusted_inbounds: ["inbound-443"]`。共享 NAT、反代和 CDN 不要加入，已知共享出口和管理地址加入 `bypass_ips`。无法确认时先用 `observe`。
 
 启动时及每分钟从面板核对生成配置和 Xray 状态。仅接受 TCP/raw 的 VLESS、VMess、Trojan 或显式仅 TCP 的 Shadowsocks。未知入站、UDP 来源、KCP、PROXY 协议、回环、私网、掩码和隧道地址均不新增封禁。读取失败或运行状态异常时暂停新增封禁。目标网络字段不代表来源。容器目录不同时将 `xray.panel_access_log` 设为容器内路径，`xray.access_log` 指向宿主机同一份文件。
+
+Xray v26.12.22 的 `streamSettings.finalmask.tcp` 中，任意一层 `proxy-protocol` 都可改变日志来源。即使已配置可信 tag，Guard 也会拒绝对该入站新增 IP 封禁。未知或结构异常的 TCP 掩码同样处理。仅有 UDP 掩码不影响直连 TCP 的判断。账号计分和禁用仍按日志中的 email 执行。
 
 `doctor` 检查文件末尾 64 KiB 内的完整日志，只采信当前策略窗口内的记录，最长回溯 24 小时，容许时钟快 1 分钟。按本机入站显示最新时间和缺失 email 数，另列超出时间范围和无法解析的条数。缺样本显示 unknown，先产生正常测试流量再复查。检查会拒绝日志掩码、仅元数据嗅探、受限 BT 规则和明显的前置全覆盖路由。复杂规则仍需实测。WireGuard 多设备共享父账号，MASQUE 的内层来源、MTProto 的匿名中继和 WireGuard 隧道地址均不能作为公网封禁依据。AmneziaWG 的 IPv6 私网 finalRules 不会替代前置的风险路由。
 
@@ -51,7 +53,7 @@ Xray access log
 
 ### 使用 API Token
 
-3x-ui 3.12.0 请创建 `admin` scope Token。Token 明文只在创建时显示一次；再次运行 `x-ui setting -getApiToken` 会轮换 `cli-fallback` Token，并立即使旧值失效。
+3x-ui 3.13.0 请创建 `admin` scope Token。Token 明文只在创建时显示一次；再次运行 `x-ui setting -getApiToken` 会轮换 `cli-fallback` Token，并立即使旧值失效。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scripts/install.sh | sudo bash -s -- \
@@ -245,7 +247,9 @@ curl -fsSL https://raw.githubusercontent.com/zachary9757/3x-abuse-guard/main/scr
 
 注意：
 
-- 保持 `routing.script` 为空。本项目验证静态 `routing.rules`；3.12.0 会拒绝或移除与内部 API 规则冲突的脚本，`doctor` 对仍出现的非空脚本失败关闭。
+- 保持 `routing.script` 为空。3x-ui 会拒绝或移除与内部 API 规则冲突的脚本，`doctor` 对仍出现的非空脚本报错。
+- 3.13.0 的主面板共享路由排在内部 API 规则之后、本地规则之前。缺少对应出站或负载均衡器的节点会跳过该共享规则。在每个节点核对合并结果，确保共享规则没有提前分流 BT、私网和风险端口。
+- `doctor` 检查首条 BT 规则、全覆盖路由及前置单条件规则对相同 IP、域名或端口条目的遮挡。它不推演网段包含、端口区间交集、正则、Geo 数据或任意组合条件。请用实际日志验证复杂规则。
 - 保留 3x-ui `direct.settings.finalRules` 中的 `geoip:private` 阻断；它是额外保护，不能替代显式的 `blocked` 路由。
 - UDP 规则会阻断 NTP `123`、SNMP `161`、CLDAP `389`、mDNS `5353` 等服务。如果用户确实需要这些协议，应删除对应端口。
 - 不要直接屏蔽 UDP/TCP `53`，否则可能影响普通 DNS。
@@ -292,15 +296,16 @@ BT                         -> TORRENT
 
 `doctor` 会检查 access log、面板 API、Xray 运行状态和版本、Native TUIC 中继结构和逐入站日志身份、`TORRENT`/`blocked`、BT 路由顺序、AmneziaWG IPv6 出口遮挡，以及用户入站（含带认证客户端的回环 SOCKS/mixed relay）的 sniffing。状态接口不可用或缺少 Xray 状态时也会报错，不会假定运行正常。
 
-3x-ui 3.12.0 会拒绝导致 Xray 无法启动的配置。`getConfigJson` 返回生成配置，不是运行配置快照；若 `doctor` 的 `xray runtime` 报告 `config refused`，请先解决面板报告的错误并重新应用配置。检查通过仅说明配置检查通过且面板未报告运行错误，不证明每条规则已经被真实流量命中；`CN_BLOCKED`、UDP 规则及具体客户端的路由结果仍需通过 access/error log 实测。
+3x-ui 可能拒绝新配置并保留或恢复旧核心。`getConfigJson` 返回生成配置，无法证明当前运行的规则。即使状态为 `running`，只要 `xray.errorMsg` 报错，Guard 也会暂停新增 IP 封禁。先解决错误并重新应用，再检查实际节点的 access/error log。避免分享完整生成配置，其中可能含中继凭据。
 
-### 3x-ui 3.12.0 升级边界
+### 3x-ui 3.13.0 升级边界
 
 - 自动化客户端变更必须使用 `/panel/api/clients/*`；`/panel/api/inbounds/update` 不再修改客户端成员、启用状态、到期时间、流量额度或续订。本项目已经使用客户端专用接口。
-- master 和所有节点应保持 3x-ui 3.12.0；禁用后仍需验证实际节点的状态收敛。
+- master 和所有节点统一升级到 3x-ui 3.13.0。迁移后的入站在目标节点保持禁用。启用后核对节点、tag、可信来源和策略映射，产生测试流量后再执行 `doctor`。本机启用的入站缺失于生成配置时会报错，远端和停用的入站不参与本机采样。
+- 主面板共享路由可以使用 `node-admin` 推送。Guard 读取生成配置仍需要 `admin`。上游新增的短时流量告警仅通知，与 Guard 的路由命中计分分开。
 - Native TUIC 客户端增删支持热应用；不能由此假定所有协议的每次 `bulkDisable` 都不会重启 Xray，仍需验证面板重启设置与既有连接行为。
 - 核心进程 stdout/stderr 的完整崩溃报告不替代本项目依赖的 Xray access log。
-- 使用 XDNS 或 port hopping 的客户端应升级到基于 Xray-core v26.11.9 或更高版本的构建。
+- XDRIVE 或 `xmc` 的两端须同步升级到兼容 v26.12.22 的核心。使用 Trojan 或 Shadowsocks JSON 订阅的客户端至少需要 Xray-core v25.10.15。使用 XDNS 或 port hopping 的客户端仍建议至少使用 v26.11.9。
 - 私有 CA 签发的出站 TLS 必须在 3x-ui 中启用 **Use system CA**。
 - systemd 安装现在会沙箱化 x-ui。使用自定义 `XUI_LOG_FOLDER` 时，应确认生成的 `ReadWritePaths` 包含日志目录，且 `3x-abuse-guard` 能读取宿主机上的 access log。
 - 不要启用 `routing.script`；本项目不解释 Lua 路由，启用后 `doctor` 会将静态路由检查标记为失败。
@@ -308,13 +313,13 @@ BT                         -> TORRENT
 
 ### Native TUIC 的客户端归属
 
-3x-ui 3.12.0 的本机 Native TUIC 将解密后的流量转发到监听 `127.0.0.1` 的认证 Xray SOCKS5 relay，账户用户名为客户端 email。中继认证不能保证 access log 带 email。v26.11.9 实测 TUIC 与嵌入式 AmneziaWG 均出现无 email 的回环记录，只能确认路由命中，无法按账号处置。来源仍为回环地址，必须保留在 `firewall.bypass_ips`，不能通过封禁 `127.0.0.1` 处理。升级后应使用脱敏 access log 样本验证 email 归属。
+3x-ui 3.13.0 将 Native TUIC 流量转给同 tag 的回环 Trojan 入站。`doctor` 要求每个 `settings.clients[]` 都有非空的 `email` 和 `password`。旧版认证 SOCKS5 中继仍须使用 `auth: password` 且每个账户都有用户名。两种中继都必须监听 `127.0.0.1` 或 `::1`。缺少中继、账户或身份信息时检查失败。
 
-`doctor` 的 `native TUIC attribution` 要求对应 SOCKS relay 监听回环地址、使用 `password` 且所有账户具有非空用户名。旧版 `noauth`、缺少账户或找不到 relay 时仍失败关闭。
+本次隔离实测中，v26.12.22 的 Trojan 中继记录包含了预期 email。旧版 v26.11.9 的 TUIC 和嵌入式 AmneziaWG 曾出现无 email 的回环记录。部署后仍须逐入站核验近期样本。缺失 email 时无法按账号处置，回环来源始终豁免 IP 封禁，保留在 `firewall.bypass_ips`。
 
 ### Kernel AmneziaWG 的保护边界
 
-3.12.0 的 `settings.server.kernelMode=true` 使用 NAT-only 内核路径，不经过 Xray，无法使用本项目的 access log 检测、计分和防滥用路由。`doctor` 的 `kernel AmneziaWG protection` 会对启用的本机 kernel 入站报错，无法解析 AmneziaWG 设置时也报错；禁用 kernel mode、改用 embedded 路径后重新检查。远端入站需要在实际承载节点执行 `doctor`，master 的结果不能证明节点受保护。
+3.13.0 的 `settings.server.kernelMode=true` 使用 NAT-only 内核路径，不经过 Xray，无法使用本项目的 access log 检测、计分和防滥用路由。`doctor` 的 `kernel AmneziaWG protection` 会对启用的本机 kernel 入站报错，无法解析 AmneziaWG 设置时也报错；禁用 kernel mode、改用 embedded 路径后重新检查。远端入站需要在实际承载节点执行 `doctor`，master 的结果不能证明节点受保护。
 
 ### Native AmneziaWG 的每客户端 IPv6 出口
 
@@ -324,7 +329,7 @@ BT                         -> TORRENT
 
 ### 禁用客户端与 Xray 重启
 
-3x-ui 3.12.0 的 **Restart Xray After Client Disable** 设置也作用于本项目调用的批量禁用接口。开启时，禁用客户端可能触发整个 Xray 重启，影响同一核心上的其他连接；关闭时，移除客户端凭据通常只阻止新连接，既有连接可能继续，来源 IP 封禁的效果还取决于是否能取得真实来源地址。Shadowsocks 热更新降低了部分客户端修改的中断，但不改变这些安全边界。
+内置 Xray-core v26.12.22 在确认移除客户端或入站时会结束对应的存量连接。主面板接受请求后，仍需确认变更已到达各节点并被核心执行。旧核心可能只移除凭据，现有会话仍可继续。面板的 **Restart Xray After Client Disable** 设置及运行时回退可能导致整核重启，影响其他客户端。Guard 不改此设置。
 
 是否开启应在 3x-ui 的 Xray 设置中明确选择；本项目不覆盖面板的重启设置。
 
@@ -457,6 +462,18 @@ sudo 3x-abuse-guardctl test-event --email test --ip 198.51.100.10 --tag TORRENT
 - `status` 展示本地记录，不会读取内核规则。仍有记录时切换后端或链名会阻止真实防火墙启动，需用原配置逐条 `unblock`。旧版记录缺少归属，先核对实际规则及原后端，再通过 `3x-abuse-guardctl unblock --legacy <ip>` 明确确认。不要把本次升级前的测试或观察库直接用作正式库，历史事件没有观察标记。
 - 账号动作先落库，再由独立任务按 email 串行执行。写前读取 enable，已停用则不重复写。失败按 1、2、4、8 秒退避，最多 5 次，超过策略窗口停止。重启后面板地址、检测器、策略或日志设置变化会停止旧任务。切到观察模式或关闭禁用也会停止排队任务。成功操作在策略窗口内去重。失败达到上限后，只有时间更新且达到阈值的事件才会重新入队。终态保留最多 7 天。达到 1024 个账号时优先回收最老的可清理终态，保留待处理任务和去重窗口内的成功记录。检查 `status` 中的 pending、failed、stopped 和 expired，确认失败后按账号人工复核。
 - 仅 HTTP 404 使用旧接口。面板接受或确认停用后发送 `client_disabled`，无法确认时发 `client_disable_failed`。对离线节点分别验证同步、新连接与存量会话。一个实例只有一个 `panel.base_url`，指向主面板时生成配置和健康检查只代表该面板，不能借此确认异地节点的入口。跨节点账号统一处置，避免每台机器重复改变同一账号。
+
+### 核对多节点禁用结果
+
+`status=succeeded` 表示面板已接受禁用或已读回停用状态。v3.13.0 批量禁用返回节点回执时，Guard 在通知中提示异常，并在 `status` 的 `failure` 字段保留固定分类。
+
+| 回执 | 处理 |
+| --- | --- |
+| `nodePending=true`、节点为 `pending` 或状态未知 | `node_apply_pending`，等待确认并核对同步 |
+| 任一节点为 `failed` | `node_apply_failed`，优先于待确认，检查失败节点 |
+| 全部为 `applied` 或未提供回执 | 不附加警告。旧面板和超时后的读回无法证明节点状态 |
+
+节点警告记录的是写入时的结果，不会自动刷新。Guard 不为刷新回执重复禁用，不记录节点返回的原始原因。请在受影响节点核对停用状态、新连接和存量会话。
 
 ## 常用命令
 

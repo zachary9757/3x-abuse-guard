@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,11 +58,16 @@ func TestRefreshFailsClosedAndUsesMountedPath(t *testing.T) {
 	c.Firewall.TrustedInbounds = []string{"direct"}
 	c.Xray.PanelAccessLog = "/container/access.log"
 	t.Setenv(c.Panel.TokenEnv, "fixture")
+	var heldBack atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/panel/api/server/getConfigJson":
 			w.Write([]byte(`{"success":true,"obj":{"log":{"access":"/container/access.log"},"inbounds":[{"tag":"direct","protocol":"vless","streamSettings":{"network":"tcp"}}]}}`))
 		case "/panel/api/server/status":
+			if heldBack.Load() {
+				w.Write([]byte(`{"success":true,"obj":{"xray":{"state":"running","errorMsg":"config refused"}}}`))
+				return
+			}
 			w.Write([]byte(`{"success":true,"obj":{"xray":{"state":"running"}}}`))
 		default:
 			t.Errorf("unexpected API %s", r.URL.Path)
@@ -77,6 +83,10 @@ func TestRefreshFailsClosedAndUsesMountedPath(t *testing.T) {
 	defer a.Close()
 	if !a.loadSources(context.Background())["direct"] {
 		t.Fatal("missing direct inbound")
+	}
+	heldBack.Store(true)
+	if a.loadSources(context.Background())["direct"] {
+		t.Fatal("trusted generated inbound while Xray retained its previous config")
 	}
 	srv.Close()
 	if a.loadSources(context.Background())["direct"] {

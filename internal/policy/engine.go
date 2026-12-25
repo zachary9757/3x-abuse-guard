@@ -290,7 +290,10 @@ func (e *Engine) disableClientOnce(ctx context.Context, ev logwatch.Event, findi
 	e.disabled[ev.Email] = now
 	e.mu.Unlock()
 
-	if err := e.panel.DisableClient(ctx, ev.Email); err != nil {
+	err := e.panel.DisableClient(ctx, ev.Email)
+	if warning := nodeApplyWarning(err); warning != "" {
+		reason = nodeApplyReason(warning, reason)
+	} else if err != nil {
 		e.mu.Lock()
 		if e.disabled[ev.Email].Equal(now) {
 			delete(e.disabled, ev.Email)

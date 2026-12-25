@@ -61,10 +61,59 @@ func directTCP(in map[string]any) bool {
 	default:
 		return false
 	}
-	for _, key := range []string{"tcpSettings", "rawSettings", "sockopt"} {
-		settings, _ := stream[key].(map[string]any)
-		if v := settings["acceptProxyProtocol"]; v != nil && v != false {
+	for key, value := range stream {
+		if value == nil {
+			continue
+		}
+		switch strings.ToLower(key) {
+		case "tcpsettings", "rawsettings", "sockopt":
+			settings, ok := value.(map[string]any)
+			if !ok {
+				return false
+			}
+			for name, v := range settings {
+				if strings.EqualFold(name, "acceptProxyProtocol") && v != nil && v != false {
+					return false
+				}
+			}
+		case "finalmask":
+			if !directTCPMasks(value) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Xray can replace the peer address from a PROXY header at any TCP mask
+// layer, independently of the legacy acceptProxyProtocol settings.
+func directTCPMasks(value any) bool {
+	mask, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	for key, raw := range mask {
+		if !strings.EqualFold(key, "tcp") || raw == nil {
+			continue
+		}
+		layers, ok := raw.([]any)
+		if !ok {
 			return false
+		}
+		for _, layer := range layers {
+			m, _ := layer.(map[string]any)
+			kind, _ := m["type"].(string)
+			for name := range m {
+				if name != "type" && strings.EqualFold(name, "type") {
+					return false // Ambiguous or noncanonical type field.
+				}
+			}
+			switch strings.ToLower(kind) {
+			case "filter", "header-custom", "fragment", "sudoku", "xmc":
+			default:
+				// Includes proxy-protocol and unrecognized masks.
+				return false
+			}
 		}
 	}
 	return true
@@ -128,7 +177,7 @@ func sourceChecks(cfg config.Config, generated map[string]any) []Check {
 	allowed := directSources(cfg, generated)
 	var checks []Check
 	for _, tag := range cfg.Firewall.TrustedInbounds {
-		checks = append(checks, Check{"source IP " + tag, allowed[tag], fmt.Sprintf("eligible direct TCP=%t; check shared NAT, proxies and bypass_ips before host-wide blocking", allowed[tag])})
+		checks = append(checks, Check{"source IP " + tag, allowed[tag], fmt.Sprintf("eligible direct TCP=%t; check PROXY protocol (including finalmask.tcp), shared NAT and bypass_ips before host-wide blocking", allowed[tag])})
 	}
 	if len(checks) == 0 {
 		checks = append(checks, Check{"source IP", true, "no firewall.trusted_inbounds configured; no new IP blocks"})
