@@ -47,7 +47,7 @@ sudo 3x-abuse-guardctl doctor
 `panel.auth_mode: auto` only falls back to login when the Token variable is
 empty. It does not retry login when a configured Token is invalid or forbidden.
 
-In 3x-ui 3.13.0, login replaces the session. Guard fetches a fresh CSRF
+In 3x-ui 3.13.5, login replaces the session. Guard fetches a fresh CSRF
 token using the authenticated cookie. Keep the panel path and cookies intact
 through proxies. A read-only doctor check cannot establish write permissions.
 Use an isolated test account to verify a disable. `test-event` only delivers
@@ -88,6 +88,7 @@ request before sampling. The master cannot validate logs on a remote node.
 
 ## A trusted tag fails the source IP check
 
+Check `streamSettings.network` and any overriding `method` for TCP/raw.
 Inspect `acceptProxyProtocol` and every layer of `streamSettings.finalmask.tcp`.
 A `proxy-protocol` mask can change the apparent source. Unknown and malformed
 TCP masks also prevent IP actions. Keep proxied tags out of the trusted list.
@@ -103,7 +104,7 @@ at its origin and verify actual log tags after it synchronizes.
 
 ## `doctor` reports `xray runtime` failure
 
-Check the Xray state and error shown by 3x-ui. In 3.13.0, `config refused` can
+Check the Xray state and error shown by 3x-ui. In 3.13.5, `config refused` can
 mean the new configuration has conflicting ports while the old core remains
 running. Resolve the reported conflict and reapply the configuration before
 rerunning `doctor`. A healthy generated config does not prove it was applied.
@@ -112,10 +113,10 @@ runtime check fails rather than assuming success.
 
 ## `doctor` reports `native TUIC attribution` failure
 
-For 3.13.0, check the same-tag Trojan listener on loopback and confirm
+For 3.13.5, check the same-tag Trojan listener on loopback and confirm
 that every relay client has both an email and a password. Do not paste
 the relay credentials into a support ticket. On older panels, check for
-a password-authenticated SOCKS relay with a username per account. Verify
+a password-authenticated SOCKS relay with a username and password per account. Verify
 email in a fresh log sample separately. Keep `127.0.0.1` and `::1` bypassed.
 
 ## `doctor` reports `kernel AmneziaWG protection` failure
@@ -128,8 +129,7 @@ master check does not cover remote inbounds: run the check on their actual node.
 
 ## `doctor` reports `routing.script is active`
 
-3x-ui 3.13.0 refuses routing scripts beside its mandatory API rule and drops
-incompatible legacy scripts from generated config. Older/custom deployments
+3x-ui 3.13.5 removed the routing script field and cleans up legacy scripts. Older/custom deployments
 may still expose scripts that bypass static rules. The guard cannot prove that
 arbitrary Lua preserves abuse protections, so the check remains fail-closed.
 
@@ -169,6 +169,24 @@ If you use the installer, pass:
 --panel-insecure-skip-verify
 ```
 
+## A risk tag is missing or has become the default
+
+Re-enable the required outbound and its dependencies. In 3.13.5 a disabled
+outbound can also hide rules from the generated configuration. Restore the
+normal egress to the first enabled position. Confirm ordinary traffic works.
+Check that only BitTorrent rules select `TORRENT`, including indirect routes.
+A line with `>> TORRENT` or `==> TORRENT` counts as activity without a torrent
+score. Review existing bans, pending actions and recent scores separately.
+The upgrade preserves the state database.
+
+## `doctor` reports proxy accounts
+
+For password-authenticated Mixed/SOCKS proxies, add at least one account.
+Check for empty usernames or passwords on those proxies and HTTP listeners.
+An explicit empty `accounts` list overrides `users`. Older configurations with
+no accounts can allow anonymous HTTP even with `auth: password`. Verify logged
+usernames against panel clients before allowing automatic disables.
+
 ## Torrent events are not detected
 
 Check:
@@ -176,7 +194,7 @@ Check:
 - Xray access log is enabled.
 - User-facing inbounds have sniffing enabled.
 - Routing has `protocol: ["bittorrent"] -> TORRENT`.
-- The `TORRENT` outbound exists and uses `blackhole`.
+- The `TORRENT` outbound is enabled, uses `blackhole` or `block` and appears after the default egress.
 
 For embedded AmneziaWG and Native TUIC, Xray logs the internal loopback relay as the source IP.
 Loopback is always exempt. Relay authentication alone cannot establish identity.
@@ -195,7 +213,7 @@ Check:
 - 3x-ui API token is valid and has `admin` scope, or login auth username/password is valid.
 - Client exists in 3x-ui with the same email.
 
-For a multi-node deployment, keep the master and every node on 3x-ui 3.13.0.
+For 3x-ui 3.13.5, upgrade the master first, then each node.
 After testing with a non-production client, verify its enabled state on the
 master and affected node, plus its effective flow and any WireGuard/AmneziaWG
 peer fields when the same client belongs to several inbounds. The guard reports

@@ -175,7 +175,7 @@ func inspectNativeTUIC(inbounds []panel.Inbound, xrayConfig map[string]any) Chec
 		case "trojan":
 			identified = relayAccountsValid(list(settings["clients"]), "email", "password")
 		case "socks":
-			identified = strings.EqualFold(stringValue(settings["auth"]), "password") && relayAccountsValid(list(settings["accounts"]), "user")
+			identified = settings["auth"] == "password" && relayAccountsValid(proxyAccounts(settings), "user", "pass")
 		}
 		if (listen != "127.0.0.1" && listen != "::1") || !identified {
 			unsupported = append(unsupported, inbound.Tag)
@@ -185,7 +185,7 @@ func inspectNativeTUIC(inbounds []panel.Inbound, xrayConfig map[string]any) Chec
 		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v have no matching generated Xray relay", missing)}
 	}
 	if len(unsupported) > 0 {
-		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v require a loopback Trojan relay with email and password for each client or an authenticated SOCKS relay with account users; Xray access logs cannot reliably attribute abuse to a client", unsupported)}
+		return Check{"native TUIC attribution", false, fmt.Sprintf("enabled local TUIC inbounds %v require a loopback Trojan relay with email and password for each client or a SOCKS relay with username and password for each account; Xray access logs cannot reliably attribute abuse to a client", unsupported)}
 	}
 	return Check{"native TUIC attribution", true, "local native TUIC relay structure is compatible; client email in access logs requires a recent sample"}
 }
@@ -366,8 +366,32 @@ func inspectXrayConfig(xrayConfig map[string]any, cfg config.Config) []Check {
 	checks := []Check{}
 	accessOK, accessMessage := hasExpectedAccessLog(xrayConfig, expectedLog(cfg.Xray))
 	checks = append(checks, Check{"xray access log", accessOK, accessMessage})
-	checks = append(checks, Check{"outbound " + cfg.Xray.TorrentTag, hasOutbound(xrayConfig, cfg.Xray.TorrentTag), "requires blackhole outbound"})
-	checks = append(checks, Check{"outbound " + cfg.Xray.BlockedTag, hasOutbound(xrayConfig, cfg.Xray.BlockedTag), "requires blackhole outbound"})
+	checks = append(checks, inspectOutbound(xrayConfig, cfg.Xray.TorrentTag), inspectOutbound(xrayConfig, cfg.Xray.BlockedTag))
+	for _, raw := range list(xrayConfig["inbounds"]) {
+		in, _ := raw.(map[string]any)
+		settings, _ := in["settings"].(map[string]any)
+		accounts := proxyAccounts(settings)
+		switch strings.ToLower(stringValue(in["protocol"])) {
+		case "mixed", "socks":
+			if !strings.EqualFold(stringValue(settings["auth"]), "password") {
+				continue
+			}
+			if settings["auth"] != "password" {
+				checks = append(checks, Check{"proxy accounts", false, fmt.Sprintf("inbound %q requires the exact auth value password", in["tag"])})
+				continue
+			}
+		case "http":
+			// An explicit empty accounts list can silently disable users authentication.
+			if len(accounts) == 0 && len(list(settings["users"])) == 0 {
+				continue // No HTTP accounts configured.
+			}
+		default:
+			continue
+		}
+		if !relayAccountsValid(accounts, "user", "pass") {
+			checks = append(checks, Check{"proxy accounts", false, fmt.Sprintf("inbound %q needs a nonempty user and pass for every account; an empty list leaves HTTP unauthenticated", in["tag"])})
+		}
+	}
 	routing, _ := xrayConfig["routing"].(map[string]any)
 	routingScript, _ := routing["script"].(string)
 	if routingScript != "" {
@@ -408,24 +432,43 @@ func hasExpectedAccessLog(cfg map[string]any, expected string) (bool, string) {
 	return true, access
 }
 
-func hasOutbound(cfg map[string]any, tag string) bool {
+func inspectOutbound(cfg map[string]any, tag string) Check {
+	name := "outbound " + tag
+	first := true
 	for _, outbound := range list(cfg["outbounds"]) {
 		m, ok := outbound.(map[string]any)
-		if !ok {
+		if !ok || m["enabled"] == false {
 			continue
 		}
-		if m["tag"] == tag && strings.EqualFold(fmt.Sprint(m["protocol"]), "blackhole") {
-			return true
+		if m["tag"] != tag {
+			first = false
+			continue
+		}
+		if first {
+			return Check{name, false, "first enabled outbound is Xray's default; place the normal egress before abuse tags"}
+		}
+		switch strings.ToLower(stringValue(m["protocol"])) {
+		case "blackhole", "block":
+			return Check{name, true, "enabled blackhole outbound"}
+		default:
+			return Check{name, false, "requires a blackhole outbound"}
 		}
 	}
-	return false
+	return Check{name, false, "missing from enabled outbounds; check the 3x-ui outbound switch and its dependencies"}
 }
 
 func hasFirstProtocolRoutingOutbound(cfg map[string]any, tag string, protocol string) (bool, string) {
 	routing, _ := cfg["routing"].(map[string]any)
-	for _, rule := range list(routing["rules"]) {
+	found := false
+	for i, rule := range list(routing["rules"]) {
 		m, ok := rule.(map[string]any)
 		if !ok {
+			continue
+		}
+		if m["outboundTag"] == tag && !containsOnly(m["protocol"], protocol) {
+			return false, fmt.Sprintf("rule %d also routes other traffic to %s; reserve this tag for %s", i+1, tag, protocol)
+		}
+		if found {
 			continue
 		}
 		if isFullCoverageRoutingRule(m) {
@@ -444,12 +487,16 @@ func hasFirstProtocolRoutingOutbound(cfg map[string]any, tag string, protocol st
 		}
 		actual := stringValue(m["outboundTag"])
 		if actual == tag {
-			return true, fmt.Sprintf("first %s rule routes to %s", protocol, tag)
+			found = true
+			continue
 		}
 		if actual == "" {
 			actual = "an unsupported target"
 		}
 		return false, fmt.Sprintf("first %s rule routes to %s; move %s before it", protocol, actual, tag)
+	}
+	if found {
+		return true, fmt.Sprintf("first %s rule routes to %s", protocol, tag)
 	}
 	return false, fmt.Sprintf("requires protocol %s rule routed to %s", protocol, tag)
 }
@@ -639,6 +686,14 @@ func hasNoAmneziaWGRouteBypass(cfg map[string]any, torrentTag, blockedTag string
 	return true, "no generated AmneziaWG IPv6 egress rule precedes abuse rules"
 }
 
+// Xray prefers a non-null accounts list over users, even when it is empty.
+func proxyAccounts(settings map[string]any) []any {
+	if settings["accounts"] != nil {
+		return list(settings["accounts"])
+	}
+	return list(settings["users"])
+}
+
 func isUserFacingInbound(inbound map[string]any) bool {
 	if strings.EqualFold(stringValue(inbound["tag"]), "api") {
 		return false
@@ -654,7 +709,7 @@ func isUserFacingInbound(inbound map[string]any) bool {
 	if !strings.EqualFold(stringValue(settings["auth"]), "password") {
 		return false
 	}
-	for _, account := range list(settings["accounts"]) {
+	for _, account := range proxyAccounts(settings) {
 		m, ok := account.(map[string]any)
 		if ok && stringValue(m["user"]) != "" {
 			return true

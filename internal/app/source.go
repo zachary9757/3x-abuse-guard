@@ -56,9 +56,7 @@ func directTCP(in map[string]any) bool {
 	if !ok {
 		return false
 	}
-	switch strings.ToLower(stringValue(stream["network"])) {
-	case "tcp", "raw":
-	default:
+	if stream["network"] == nil {
 		return false
 	}
 	for key, value := range stream {
@@ -66,6 +64,12 @@ func directTCP(in map[string]any) bool {
 			continue
 		}
 		switch strings.ToLower(key) {
+		case "network", "method":
+			// Xray's method overrides network. Require every spelling to agree on TCP.
+			transport, _ := value.(string)
+			if !strings.EqualFold(transport, "tcp") && !strings.EqualFold(transport, "raw") {
+				return false
+			}
 		case "tcpsettings", "rawsettings", "sockopt":
 			settings, ok := value.(map[string]any)
 			if !ok {

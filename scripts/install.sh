@@ -855,7 +855,8 @@ print_next_steps() {
 安装完成。
 
 下一步：
-1. 确认 3x-ui 3.13.0 master 和所有节点版本一致，Token 使用 admin scope、routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG，并在各实际节点检查 Xray 运行状态、Native TUIC 中继的日志 email、access log、TORRENT/blocked 出站、共享与本地路由顺序和 sniffing。
+1. 3x-ui 3.13.5 请先升级 master，再升级各节点。Token 使用 admin scope，保持 routing.script 为空，关闭不受本项目保护的 Kernel AmneziaWG。
+   各节点应将正常出口排在首位，启用 TORRENT 和 blocked，确保只有 BT 规则使用 TORRENT。检查共享与本地路由顺序、sniffing、Xray 运行状态和 access log，核对 Native TUIC 中继的日志 email。
    查看配置片段：
      3x-abuse-guard print-xray-policy
 

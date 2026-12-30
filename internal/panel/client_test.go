@@ -76,6 +76,9 @@ func TestLoginRefreshesCSRFAndRetriesExpiredSession(t *testing.T) {
 				http.Error(w, "stale csrf", http.StatusForbidden)
 				return
 			}
+			if r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+				t.Error("expected an API response even when the session expires")
+			}
 			if requests == 2 {
 				http.Error(w, "expired", http.StatusUnauthorized)
 				return

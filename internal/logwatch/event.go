@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ type Event struct {
 	Kind            EventKind
 }
 
-var accessLogPattern = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) from (.+?) accepted ([^:]+):(.+?) \[(.+?)\s+(?:>>|->|==>)\s+(.+?)\](?: email: (.*))?$`)
+var accessLogPattern = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) from (.+?) accepted (\S+) \[(.+?)\s+(>>|->|==>)\s+(.+?)\](?: email: (.*))?$`)
 
 func ParseLine(line string, torrentTag string, blockedTag string) (Event, bool) {
 	return ParseLineInLocation(line, torrentTag, blockedTag, time.Local)
@@ -61,24 +62,47 @@ func ParseLineInLocation(line, torrentTag, blockedTag string, loc *time.Location
 		return Event{}, false
 	}
 
+	network, target, _ := strings.Cut(m[3], ":")
+	// HTTP and Mixed proxies log request.URL, including //host:port for CONNECT.
+	// Keep paths, credentials and query strings out of reports and stored events.
+	if strings.HasPrefix(m[3], "//") || strings.HasPrefix(target, "//") {
+		u, err := url.Parse(m[3])
+		if err != nil || u.Hostname() == "" {
+			return Event{}, false
+		}
+		port := u.Port()
+		if port == "" {
+			port = "80"
+			if u.Scheme == "https" {
+				port = "443"
+			}
+		}
+		network, target = "tcp", net.JoinHostPort(u.Hostname(), port)
+		line = strings.Replace(line, " accepted "+m[3]+" ", " accepted tcp:"+target+" ", 1)
+	}
+	if network == "" || target == "" {
+		return Event{}, false
+	}
+
 	outbound := strings.TrimSpace(m[6])
 	kind := KindNormal
-	switch outbound {
-	case torrentTag:
-		kind = KindTorrent
-	case blockedTag:
-		kind = KindBlocked
-	default:
-		kind = KindNormal
+	// Only -> is a routing match. >> uses the default and ==> a forced outbound.
+	if m[5] == "->" {
+		switch outbound {
+		case torrentTag:
+			kind = KindTorrent
+		case blockedTag:
+			kind = KindBlocked
+		}
 	}
 
 	return Event{
 		Time:          ts,
 		SourceIP:      src,
 		SourceNetwork: sourceNetwork,
-		Target:        strings.TrimSpace(m[4]),
-		Network:       strings.TrimSpace(m[3]),
-		Inbound:       strings.TrimSpace(m[5]),
+		Target:        target,
+		Network:       network,
+		Inbound:       strings.TrimSpace(m[4]),
 		Outbound:      outbound,
 		Email:         email,
 		Raw:           line,

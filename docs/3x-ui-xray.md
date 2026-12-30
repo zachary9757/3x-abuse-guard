@@ -1,6 +1,6 @@
-# 3x-ui 3.13.0 / Xray Setup
+# 3x-ui 3.13.5 / Xray Setup
 
-This guide is checked against the source of 3x-ui `v3.13.0`, which bundles
+This guide is checked against the source of 3x-ui `v3.13.5`, which bundles
 Xray-core `v26.12.22`. Validate your deployed configuration with `doctor` and real access logs.
 
 `3x-abuse-guard` depends on the Xray access log and two outbound tags:
@@ -19,7 +19,9 @@ affects the account across associated inbounds.
 For host-wide IP blocking, explicitly list confirmed direct inbound tags
 in `firewall.trusted_inbounds`. The default is empty. Every minute Guard
 checks the generated config and Xray health. Only VLESS, VMess, Trojan and
-explicitly TCP-only Shadowsocks on TCP/raw may qualify. Keep shared NAT,
+explicitly TCP-only Shadowsocks on TCP/raw may qualify. The generated stream
+must specify `network`. If `method` is also present, both must denote TCP/raw
+because Xray gives `method` precedence. Keep shared NAT,
 proxies and CDNs out. Exempt known shared or administrative addresses using
 `firewall.bypass_ips`. A UDP source is never eligible. A UDP destination alone
 does not establish the source transport. Inspect a local panel on each node.
@@ -31,9 +33,9 @@ Xray can read the peer address from the header. Unknown or malformed TCP
 masks also suspend new IP blocks for that inbound. UDP-only masks do not
 affect TCP eligibility. Account actions still use the logged email.
 
-## Important 3.13.0 Defaults
+## Important 3.13.5 Defaults
 
-The following relevant 3x-ui defaults remain present in 3.13.0:
+The following relevant 3x-ui defaults remain present in 3.13.5:
 
 - Xray access logging set to `none`.
 - A `blocked` blackhole outbound.
@@ -84,7 +86,7 @@ Enable the Xray access log:
 3x-ui stores configured Xray log filenames in its log directory. The default is
 `/var/log/x-ui`; `XUI_LOG_FOLDER` can override it. If 3x-ui runs in a container,
 `xray.access_log` in `3x-abuse-guard` must use the host-visible mounted path.
-3x-ui 3.13.0 also sandboxes the x-ui systemd service. If `XUI_LOG_FOLDER` is
+3x-ui 3.13.5 also sandboxes the x-ui systemd service. If `XUI_LOG_FOLDER` is
 customized, verify that the generated x-ui drop-in includes that directory in
 `ReadWritePaths` and that the guard can read the host-visible log.
 Confirm the real path before starting the daemon:
@@ -96,7 +98,18 @@ sudo tail -n 5 /var/log/x-ui/access.log
 
 ## Outbounds
 
-Keep the existing `blocked` outbound. Add `TORRENT` if it is absent:
+Keep a normal egress such as `direct` first. Xray uses the first enabled
+outbound as its default. Keep `blocked` and `TORRENT` enabled after it.
+An outbound switch can also remove dependent rules, balancers and chained
+outbounds from the generated node configuration. After any switch, recheck
+the effective order and run `doctor` on each affected node.
+
+Reserve `TORRENT` for BitTorrent alone, including any balancer selections.
+Only a routing match (`->`) scores by tag. Default (`>>`) and forced (`==>`)
+detours still count toward outbound statistics, scan and rate detection.
+`doctor` checks direct rule targets. Verify indirect selections separately.
+
+Add `TORRENT` if it is absent.
 
 ```json
 {
@@ -106,7 +119,7 @@ Keep the existing `blocked` outbound. Add `TORRENT` if it is absent:
 }
 ```
 
-The resulting configuration must contain both blackhole outbounds:
+These entries belong after the normal outbound. Guard also recognizes the Xray alias `block`.
 
 ```json
 {
@@ -123,12 +136,11 @@ The resulting configuration must contain both blackhole outbounds:
 
 ## Routing Rules
 
-Leave `routing.script` empty. 3x-ui 3.13.0 refuses a script beside its mandatory
-API rule and drops incompatible legacy scripts from generated config. `doctor`
-retains the nonempty-script failure for older or custom deployments; it does
-not parse or execute arbitrary Lua.
+3x-ui 3.13.5 removed the routing script field and cleans up legacy scripts.
+Guard cannot verify Lua policies. A nonempty `routing.script` still fails
+the routing checks on older or custom deployments.
 
-In 3.13.0 a node inserts shared rules from the master after the internal API
+In 3.13.5 a node inserts shared rules from the master after the internal API
 rule and before its local rules. A missing outbound or balancer on that node
 can cause a shared rule to be skipped. Check the merged configuration on every
 node. A token with `node-admin` scope can deliver shared policies but does not
@@ -193,7 +205,7 @@ This sniffing schema remains valid with Xray-core `v26.12.22`. Xray recognizes
 bittorrent separately from `destOverride`, so `bittorrent` does not need to be
 added to that list.
 
-MASQUE remains a user-facing protocol in 3x-ui 3.13.0 and is included in the same
+MASQUE remains a user-facing protocol in 3x-ui 3.13.5 and is included in the same
 sniffing check. Before relying on enforcement for MASQUE, verify a real,
 redacted access-log sample contains the expected source, inbound, outbound and
 client email.
@@ -203,7 +215,7 @@ Combine this project with 3x-ui traffic quotas and IP limits.
 
 ## Native AmneziaWG
 
-3x-ui 3.13.0 relays embedded AmneziaWG traffic through an internal loopback
+3x-ui 3.13.5 relays embedded AmneziaWG traffic through an internal loopback
 SOCKS5 inbound. Routing and sniffing can work while the access log omits
 email. This occurred with v26.11.9 for both embedded AmneziaWG and Native
 TUIC. The relay is exempt even without a configured bypass. Without email,
@@ -213,7 +225,7 @@ Authenticated loopback SOCKS/mixed relays are included in `doctor`'s sniffing
 check; anonymous internal proxies are excluded. An AmneziaWG-only deployment
 therefore does not need a separate VLESS/VMess inbound to pass this check.
 
-The 3.13.0 private-address finalRules on generated IPv6 exits do not
+The 3.13.5 private-address finalRules on generated IPv6 exits do not
 produce a risk tag. Per-client IPv6 egress can still bypass abuse routing.
 With IPv6 enabled, a valid
 external interface and a peer IPv6 AllowedIPs entry, 3x-ui prepends an
@@ -232,24 +244,38 @@ ignored; remote inbounds must be checked by running `doctor` on their actual nod
 
 ## Native TUIC
 
-3x-ui 3.13.0 forwards native TUIC traffic to a Trojan inbound with the
+3x-ui 3.13.5 forwards native TUIC traffic to a Trojan inbound with the
 same tag on loopback. Each entry in `settings.clients` needs a nonempty
 email and password. Guard also accepts the 3.12.0 SOCKS5 relay with
-`auth: password` and a username on every account. Both checks require
+`auth: password` and a username and password on every account. Both checks require
 a loopback listener and at least one account. Anonymous relays fail.
 
 Verify a recent access-log sample with the expected email for each local
 inbound. The generated config can contain credentials. Never publish it
 unredacted. Keep both loopback addresses in `firewall.bypass_ips`.
 
-## 3.13.0 Client And Node Changes
+## HTTP and Mixed proxies
 
-Upgrade the master and all nodes together. An inbound moved to a new node stays
+TLS does not qualify proxy listeners for host-wide blocking. Check that each
+password-authenticated Mixed or SOCKS inbound has accounts. Every account
+on these proxies and on HTTP listeners needs a nonempty username and password. An empty
+list can leave the HTTP side open. Xray uses `users` only when `accounts`
+is missing or null. An explicit empty `accounts` wins.
+
+For HTTP CONNECT and absolute HTTP(S) URLs, Guard reports a TCP host and port.
+Paths, URL credentials and queries are omitted from new stored events. Protect
+the original Xray log separately. Check that any proxy username logged as
+`email` maps to the intended panel client before enabling account actions.
+
+## 3.13.5 Client And Node Changes
+
+Upgrade the master first, then its nodes. An inbound moved to a new node stays
 disabled until enabled there. Check the destination's access-log path, inbound
 tag, policy assignments and trusted sources. Run `doctor` after sending controlled
 traffic. It skips disabled and remote inbounds and flags enabled local inbounds
 missing from the generated config. Kernel AmneziaWG has a separate check.
 
+Panel alerts about shared subscriptions do not contribute to Guard scores.
 After login, Guard refreshes CSRF with the authenticated cookie. A successful
 `bulkDisable` requires one change and no skip for the target. Check the master
 and each affected node separately. `status=succeeded` refers to the master.
@@ -262,8 +288,8 @@ owning inbound. Core crash reports cannot replace the Xray access log.
 
 XDRIVE and `xmc` require compatible upgrades on both ends. Clients consuming
 Trojan or Shadowsocks JSON subscriptions need Xray-core 25.10.15 or later.
-See the [upstream release notes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0)
-and [Guard verification](verification-v3.13.0.md).
+See the [upstream release notes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.5)
+and [Guard verification](verification-v3.13.5.md).
 
 ## Apply And Verify
 
@@ -273,7 +299,7 @@ Save the Xray configuration and restart Xray from 3x-ui. Then run:
 sudo 3x-abuse-guardctl doctor
 ```
 
-On 3x-ui 3.13.0, the configured API token must have the `admin` scope. A
+On 3x-ui 3.13.5, the configured API token must have the `admin` scope. A
 `monitor`, `node-admin` or `node-sync` token cannot read the assembled Xray config used by
 this check.
 

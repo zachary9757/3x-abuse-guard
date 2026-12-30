@@ -37,6 +37,7 @@ func compatibilityConfig() map[string]any {
 	return map[string]any{
 		"log": map[string]any{"access": "/var/log/x-ui/access.log"},
 		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
 			map[string]any{"tag": "TORRENT", "protocol": "blackhole"},
 			map[string]any{"tag": "blocked", "protocol": "blackhole"},
 			map[string]any{"tag": "amneziawg-v6-1-alice", "protocol": "freedom"},
@@ -176,6 +177,7 @@ func TestDoctorChecksRuntimeStatus(t *testing.T) {
 	}{
 		{"running", 200, `{"success":true,"obj":{"xray":{"state":"running","errorMsg":"","version":"26.10.10"}}}`, true, "26.10.10"},
 		{"refused config", 200, `{"success":true,"obj":{"xray":{"state":"running","errorMsg":"config refused: port collision"}}}`, false, "config refused"},
+		{"stopped with installed core", 200, `{"success":true,"obj":{"xray":{"state":"stop","version":"26.12.22"}}}`, false, "stop"},
 		{"stopped", 200, `{"success":true,"obj":{"xray":{"state":"stop"}}}`, false, "stop"},
 		{"core error", 200, `{"success":true,"obj":{"xray":{"state":"error","errorMsg":"failed to start"}}}`, false, "failed to start"},
 		{"missing Xray", 200, `{"success":true,"obj":{}}`, false, "no Xray state"},
@@ -321,15 +323,16 @@ func TestNativeTUICAuthenticatedRelay(t *testing.T) {
 		accounts                     []any
 		wantOK                       bool
 	}{
-		{"v3.11", "socks", "127.0.0.1", "password", []any{map[string]any{"user": "alice"}}, true},
-		{"IPv6 loopback", "socks", "[::1]", "password", []any{map[string]any{"user": "alice"}}, true},
-		{"wrong protocol", "vless", "127.0.0.1", "password", []any{map[string]any{"user": "alice"}}, false},
-		{"public listener", "socks", "0.0.0.0", "password", []any{map[string]any{"user": "alice"}}, false},
-		{"noauth", "socks", "127.0.0.1", "noauth", []any{map[string]any{"user": "alice"}}, false},
+		{"v3.11", "socks", "127.0.0.1", "password", []any{map[string]any{"user": "alice", "pass": "test"}}, true},
+		{"IPv6 loopback", "socks", "[::1]", "password", []any{map[string]any{"user": "alice", "pass": "test"}}, true},
+		{"wrong protocol", "vless", "127.0.0.1", "password", []any{map[string]any{"user": "alice", "pass": "test"}}, false},
+		{"public listener", "socks", "0.0.0.0", "password", []any{map[string]any{"user": "alice", "pass": "test"}}, false},
+		{"noauth", "socks", "127.0.0.1", "noauth", []any{map[string]any{"user": "alice", "pass": "test"}}, false},
+		{"missing password", "socks", "127.0.0.1", "password", []any{map[string]any{"user": "alice"}}, false},
 		{"missing accounts", "socks", "127.0.0.1", "password", nil, false},
-		{"empty user", "socks", "127.0.0.1", "password", []any{map[string]any{"user": " "}}, false},
-		{"invalid user type", "socks", "127.0.0.1", "password", []any{map[string]any{"user": 1}}, false},
-		{"one anonymous account", "socks", "127.0.0.1", "password", []any{map[string]any{"user": "alice"}, map[string]any{}}, false},
+		{"empty user", "socks", "127.0.0.1", "password", []any{map[string]any{"user": " ", "pass": "test"}}, false},
+		{"invalid user type", "socks", "127.0.0.1", "password", []any{map[string]any{"user": 1, "pass": "test"}}, false},
+		{"one anonymous account", "socks", "127.0.0.1", "password", []any{map[string]any{"user": "alice", "pass": "test"}, map[string]any{}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := compatibilityConfig()
